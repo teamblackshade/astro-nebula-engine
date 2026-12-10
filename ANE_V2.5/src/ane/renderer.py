@@ -47,12 +47,13 @@ class RenderSettings:
     loop_motion: 'bool' = False
     seed: 'int' = 2026
     # ---- 动画曲线（时间轴面板）----
-    # 运动曲线：motion 从 0 到 1 的推进方式
-    ease_motion: 'str' = 'linear'      # linear / ease_in / ease_out / ease_in_out / smooth
+    # 运动曲线：motion 从 0 到 1 的推进方式。
+    # 默认 smooth = S 曲线（两头慢、中间快），也就是速度上的钟形分布。
+    ease_motion: 'str' = 'smooth'
     ease_motion_pow: 'float' = 2.0     # 缓动强度（1=线性，越大越陡）
-    # 速度曲线关键帧：[(时间秒, 速度倍数), ...]，按时间升序。
+    # 速度曲线采样：[(时间秒, 速度倍数), ...]，按时间升序。
     # 非空时优先于 ease_motion；曲线积分后归一化，保证整段仍走完 100%。
-    # 为空 = 用旧的 ease_motion 预设（旧设置文件仍然可读）。
+    # 为空 = 用 ease_motion（旧设置文件仍然可读）。
     speed_keys: 'list' = field(default_factory=list)
     # 入点/出点：动画主体在这段区间内推进（占整段的比例）
     motion_in: 'float' = 0.0           # 从整段第几秒开始运动
@@ -131,8 +132,8 @@ def motion_progress(t: 'float', s: 'RenderSettings') -> 'float':
 
 
 # ---------------- 速度曲线 ----------------
-SPEED_MIN = 0.1
-SPEED_MAX = 8.0
+SPEED_MIN = 0.05
+SPEED_MAX = 4.0
 SPEED_LUT_N = 1024
 
 
