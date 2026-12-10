@@ -134,13 +134,14 @@ def motion_progress(t: 'float', s: 'RenderSettings') -> 'float':
 # ---------------- 速度曲线 ----------------
 SPEED_MIN = 0.05
 SPEED_MAX = 4.0
-SPEED_LUT_N = 1024
+SPEED_LUT_N = 2048
 
 
-def _speed_curve_samples(keys: 'list', duration: 'float', t_in: 'float', t_out: 'float'):
-    """把 (时间秒, 速度) 关键帧裁到 [t_in, t_out] 并转成归一化区间内的折线。
+def _speed_nodes(keys: 'list', duration: 'float', t_in: 'float', t_out: 'float'):
+    """把 (时间秒, 速度) 节点裁到 [t_in, t_out]，转成归一化区间内的节点。
 
     返回 (xs, vs)：xs 是 0..1 的归一化时间，vs 是对应速度，按 xs 升序。
+    两端自动补齐，保证 x=0 和 x=1 都有定义（否则曲线画不到头）。
     """
     span = max(1e-6, t_out - t_in)
     pts = []
@@ -155,42 +156,110 @@ def _speed_curve_samples(keys: 'list', duration: 'float', t_in: 'float', t_out: 
     if not pts:
         return [0.0, 1.0], [1.0, 1.0]
     pts.sort(key=lambda p: p[0])
-    # 补两端：区间外的速度按最近端点延伸，保证 0 和 1 都有定义
     if pts[0][0] > 0.0:
         pts.insert(0, (0.0, pts[0][1]))
     if pts[-1][0] < 1.0:
         pts.append((1.0, pts[-1][1]))
-    xs = [p[0] for p in pts]
-    vs = [p[1] for p in pts]
-    return xs, vs
+    # 合并时间上重合的节点（保留后出现的），避免除零
+    merged = [pts[0]]
+    for p in pts[1:]:
+        if p[0] - merged[-1][0] < 1e-6:
+            merged[-1] = (merged[-1][0], p[1])
+        else:
+            merged.append(p)
+    if len(merged) < 2:
+        merged = [(0.0, merged[0][1]), (1.0, merged[0][1])]
+    return [p[0] for p in merged], [p[1] for p in merged]
 
 
-def _speed_area(xs: 'list', vs: 'list', a: 'float', b: 'float') -> 'float':
-    """折线速度在 [a, b] 上的积分（梯形法，分段精确）。
+def _pchip_slopes(xs: 'list', vs: 'list') -> 'list':
+    """单调三次 Hermite（PCHIP）的切线斜率：曲线平滑且不过冲出负速度。"""
+    n = len(xs)
+    if n < 2:
+        return [0.0] * n
+    h = [xs[i + 1] - xs[i] for i in range(n - 1)]
+    delta = []
+    for i in range(n - 1):
+        delta.append((vs[i + 1] - vs[i]) / h[i] if h[i] > 1e-12 else 0.0)
+    m = [0.0] * n
+    if n == 2:
+        m[0] = m[1] = delta[0]
+        return m
+    m[0] = delta[0]
+    m[-1] = delta[-1]
+    for i in range(1, n - 1):
+        if delta[i - 1] * delta[i] <= 0.0:
+            m[i] = 0.0            # 极值点：切线压平，防止过冲
+        else:
+            w1 = 2.0 * h[i] + h[i - 1]
+            w2 = h[i] + 2.0 * h[i - 1]
+            m[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i])
+    return m
 
-    折线积分出来是二次曲线，所以位置曲线天然 C1 连续，不会顿挫。
-    """
+
+def _pchip_eval(xs: 'list', vs: 'list', ms: 'list', x: 'float') -> 'float':
+    """在归一化时间 x 处求 PCHIP 插值。"""
+    x = min(1.0, max(0.0, x))
+    n = len(xs)
+    if n == 0:
+        return 1.0
+    if n == 1:
+        return vs[0]
+    if x <= xs[0]:
+        return vs[0]
+    if x >= xs[-1]:
+        return vs[-1]
+    lo, hi = 0, n - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if xs[mid] <= x:
+            lo = mid
+        else:
+            hi = mid
+    h = xs[hi] - xs[lo]
+    if h <= 1e-12:
+        return vs[lo]
+    t = (x - xs[lo]) / h
+    t2 = t * t
+    t3 = t2 * t
+    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    h10 = t3 - 2.0 * t2 + t
+    h01 = -2.0 * t3 + 3.0 * t2
+    h11 = t3 - t2
+    return (h00 * vs[lo] + h10 * h * ms[lo]
+            + h01 * vs[hi] + h11 * h * ms[hi])
+
+
+def _speed_profiled(keys: 'list', duration: 'float', t_in: 'float', t_out: 'float'):
+    """返回 (xs, vs, ms)，供画曲线和积分共用。"""
+    xs, vs = _speed_nodes(keys, duration, t_in, t_out)
+    ms = _pchip_slopes(xs, vs)
+    return xs, vs, ms
+
+
+def _speed_area_smooth(xs, vs, ms, a: 'float', b: 'float') -> 'float':
+    """平滑速度曲线在 [a, b] 上的积分（高斯-勒让德，每段 4 点，精度足够）。"""
     if b <= a:
         return 0.0
+    # 4 点 Gauss-Legendre 在 [-1,1] 上的节点与权重
+    gx = (-0.8611363115940526, -0.3399810435848563,
+          0.3399810435848563, 0.8611363115940526)
+    gw = (0.3478548451374538, 0.6521451548625461,
+          0.6521451548625461, 0.3478548451374538)
     area = 0.0
-    for i in range(len(xs) - 1):
+    n = len(xs)
+    for i in range(n - 1):
         x0, x1 = xs[i], xs[i + 1]
-        if x1 <= a:
-            continue
-        if x0 >= b:
-            break
-        v0, v1 = vs[i], vs[i + 1]
-        seg = x1 - x0
-        if seg <= 0:
+        if x1 <= a or x0 >= b:
             continue
         lo = max(a, x0)
         hi = min(b, x1)
         if hi <= lo:
             continue
-        # 段内线性插值端点速度
-        va = v0 + (v1 - v0) * (lo - x0) / seg
-        vb = v0 + (v1 - v0) * (hi - x0) / seg
-        area += (va + vb) * 0.5 * (hi - lo)
+        half = 0.5 * (hi - lo)
+        mid = 0.5 * (hi + lo)
+        for gxi, gwi in zip(gx, gw):
+            area += gwi * _pchip_eval(xs, vs, ms, mid + half * gxi) * half
     return area
 
 
@@ -204,18 +273,16 @@ def _speed_lut(keys: 'list', duration: 'float', t_in: 'float', t_out: 'float'):
     hit = _SPEED_LUT_CACHE.get(key)
     if hit is not None:
         return hit
-    xs, vs = _speed_curve_samples(keys, duration, t_in, t_out)
-    total = _speed_area(xs, vs, 0.0, 1.0)
+    xs, vs, ms = _speed_profiled(keys, duration, t_in, t_out)
+    total = _speed_area_smooth(xs, vs, ms, 0.0, 1.0)
     if total <= 1e-9:
-        # 速度全为 0 之类的退化情况：退回匀速
         lut = np.linspace(0.0, 1.0, SPEED_LUT_N, dtype=np.float32)
     else:
         lut = np.empty(SPEED_LUT_N, dtype=np.float32)
         for i in range(SPEED_LUT_N):
-            lut[i] = _speed_area(xs, vs, 0.0, i / (SPEED_LUT_N - 1)) / total
+            lut[i] = _speed_area_smooth(xs, vs, ms, 0.0, i / (SPEED_LUT_N - 1)) / total
         lut[0] = 0.0
         lut[-1] = 1.0
-    # 缓存别无限长：动画曲线改动频繁时只保留最近若干组
     if len(_SPEED_LUT_CACHE) > 64:
         _SPEED_LUT_CACHE.clear()
     _SPEED_LUT_CACHE[key] = lut
@@ -236,26 +303,19 @@ def _speed_progress(raw: 'float', keys: 'list', duration: 'float',
 
 def speed_at(x: 'float', keys: 'list', duration: 'float',
              t_in: 'float', t_out: 'float') -> 'float':
-    """归一化时间处的瞬时速度（画曲线用）。"""
-    xs, vs = _speed_curve_samples(keys, duration, t_in, t_out)
-    x = min(1.0, max(0.0, x))
-    for i in range(len(xs) - 1):
-        if xs[i] <= x <= xs[i + 1]:
-            seg = xs[i + 1] - xs[i]
-            if seg <= 0:
-                return vs[i]
-            f = (x - xs[i]) / seg
-            return vs[i] + (vs[i + 1] - vs[i]) * f
-    return vs[-1] if vs else 1.0
+    """归一化时间处的瞬时速度（画曲线用，平滑插值）。"""
+    xs, vs, ms = _speed_profiled(keys, duration, t_in, t_out)
+    return _pchip_eval(xs, vs, ms, x)
 
 
 # ---------------- 速度曲线预设 ----------------
+# 归一化时间 0..1 上的速度节点。s_curve 是钟形（两头慢中间快）= 位置上的标准 S。
 SPEED_PRESETS = {
     'uniform': [(0.0, 1.0), (1.0, 1.0)],
-    'slow_start': [(0.0, 0.3), (0.5, 0.75), (1.0, 1.6)],
-    'slow_end': [(0.0, 1.6), (0.5, 0.75), (1.0, 0.3)],
-    's_curve': [(0.0, 0.3), (0.25, 0.6), (0.5, 1.0), (0.75, 1.5), (1.0, 2.2)],
-    'snap': [(0.0, 0.05), (0.75, 0.05), (0.92, 1.2), (1.0, 4.0)],
+    'slow_start': [(0.0, 0.25), (0.5, 0.9), (1.0, 2.0)],
+    'slow_end': [(0.0, 2.0), (0.5, 0.9), (1.0, 0.25)],
+    's_curve': [(0.0, 0.15), (0.25, 1.0), (0.5, 2.2), (0.75, 1.0), (1.0, 0.15)],
+    'snap': [(0.0, 0.05), (0.75, 0.05), (0.92, 1.4), (1.0, 3.8)],
 }
 
 
