@@ -1,5 +1,5 @@
 from __future__ import annotations
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Callable
 import math
 import os
@@ -50,6 +50,10 @@ class RenderSettings:
     # 运动曲线：motion 从 0 到 1 的推进方式
     ease_motion: 'str' = 'linear'      # linear / ease_in / ease_out / ease_in_out / smooth
     ease_motion_pow: 'float' = 2.0     # 缓动强度（1=线性，越大越陡）
+    # 速度曲线关键帧：[(时间秒, 速度倍数), ...]，按时间升序。
+    # 非空时优先于 ease_motion；曲线积分后归一化，保证整段仍走完 100%。
+    # 为空 = 用旧的 ease_motion 预设（旧设置文件仍然可读）。
+    speed_keys: 'list' = field(default_factory=list)
     # 入点/出点：动画主体在这段区间内推进（占整段的比例）
     motion_in: 'float' = 0.0           # 从整段第几秒开始运动
     motion_out: 'float' = 0.0          # 到整段第几秒停止（0 = 用 duration）
@@ -102,7 +106,11 @@ def ease(x: 'float', kind: 'str' = 'linear', power: 'float' = 2.0) -> 'float':
 
 
 def motion_progress(t: 'float', s: 'RenderSettings') -> 'float':
-    """动画主体进度：先按入点/出点裁剪区间，再套缓动曲线。"""
+    """动画主体进度：先按入点/出点裁剪区间，再套缓动曲线。
+
+    speed_keys 非空时改用速度曲线：对速度做积分再归一化到 1.0，
+    这样「哪里快」由曲线高度直接决定，整段仍然走完 100%。
+    """
     duration = max(0.1, s.duration)
     t_in = max(0.0, min(duration, float(s.motion_in)))
     t_out = float(s.motion_out)
@@ -116,7 +124,145 @@ def motion_progress(t: 'float', s: 'RenderSettings') -> 'float':
         # 往返：0->1->0
         raw = (1.0 - math.cos(raw * math.pi * 2)) / 2.0
         return raw
+    keys = getattr(s, 'speed_keys', None)
+    if keys:
+        return _speed_progress(raw, keys, duration, t_in, t_out)
     return ease(raw, s.ease_motion, s.ease_motion_pow)
+
+
+# ---------------- 速度曲线 ----------------
+SPEED_MIN = 0.1
+SPEED_MAX = 8.0
+SPEED_LUT_N = 1024
+
+
+def _speed_curve_samples(keys: 'list', duration: 'float', t_in: 'float', t_out: 'float'):
+    """把 (时间秒, 速度) 关键帧裁到 [t_in, t_out] 并转成归一化区间内的折线。
+
+    返回 (xs, vs)：xs 是 0..1 的归一化时间，vs 是对应速度，按 xs 升序。
+    """
+    span = max(1e-6, t_out - t_in)
+    pts = []
+    for k in keys:
+        try:
+            kt, kv = float(k[0]), float(k[1])
+        except (TypeError, IndexError, ValueError):
+            continue
+        x = (kt - t_in) / span
+        v = min(SPEED_MAX, max(SPEED_MIN, kv))
+        pts.append((min(1.0, max(0.0, x)), v))
+    if not pts:
+        return [0.0, 1.0], [1.0, 1.0]
+    pts.sort(key=lambda p: p[0])
+    # 补两端：区间外的速度按最近端点延伸，保证 0 和 1 都有定义
+    if pts[0][0] > 0.0:
+        pts.insert(0, (0.0, pts[0][1]))
+    if pts[-1][0] < 1.0:
+        pts.append((1.0, pts[-1][1]))
+    xs = [p[0] for p in pts]
+    vs = [p[1] for p in pts]
+    return xs, vs
+
+
+def _speed_area(xs: 'list', vs: 'list', a: 'float', b: 'float') -> 'float':
+    """折线速度在 [a, b] 上的积分（梯形法，分段精确）。
+
+    折线积分出来是二次曲线，所以位置曲线天然 C1 连续，不会顿挫。
+    """
+    if b <= a:
+        return 0.0
+    area = 0.0
+    for i in range(len(xs) - 1):
+        x0, x1 = xs[i], xs[i + 1]
+        if x1 <= a:
+            continue
+        if x0 >= b:
+            break
+        v0, v1 = vs[i], vs[i + 1]
+        seg = x1 - x0
+        if seg <= 0:
+            continue
+        lo = max(a, x0)
+        hi = min(b, x1)
+        if hi <= lo:
+            continue
+        # 段内线性插值端点速度
+        va = v0 + (v1 - v0) * (lo - x0) / seg
+        vb = v0 + (v1 - v0) * (hi - x0) / seg
+        area += (va + vb) * 0.5 * (hi - lo)
+    return area
+
+
+_SPEED_LUT_CACHE = {}
+
+
+def _speed_lut(keys: 'list', duration: 'float', t_in: 'float', t_out: 'float'):
+    """把速度曲线预先积成 LUT 并缓存，每帧只查表，避免重复积分。"""
+    key = (tuple((round(float(k[0]), 6), round(float(k[1]), 6)) for k in keys),
+           round(duration, 4), round(t_in, 4), round(t_out, 4))
+    hit = _SPEED_LUT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    xs, vs = _speed_curve_samples(keys, duration, t_in, t_out)
+    total = _speed_area(xs, vs, 0.0, 1.0)
+    if total <= 1e-9:
+        # 速度全为 0 之类的退化情况：退回匀速
+        lut = np.linspace(0.0, 1.0, SPEED_LUT_N, dtype=np.float32)
+    else:
+        lut = np.empty(SPEED_LUT_N, dtype=np.float32)
+        for i in range(SPEED_LUT_N):
+            lut[i] = _speed_area(xs, vs, 0.0, i / (SPEED_LUT_N - 1)) / total
+        lut[0] = 0.0
+        lut[-1] = 1.0
+    # 缓存别无限长：动画曲线改动频繁时只保留最近若干组
+    if len(_SPEED_LUT_CACHE) > 64:
+        _SPEED_LUT_CACHE.clear()
+    _SPEED_LUT_CACHE[key] = lut
+    return lut
+
+
+def _speed_progress(raw: 'float', keys: 'list', duration: 'float',
+                    t_in: 'float', t_out: 'float') -> 'float':
+    """归一化时间 raw(0..1) -> 动画进度(0..1)。"""
+    lut = _speed_lut(keys, duration, t_in, t_out)
+    x = min(1.0, max(0.0, raw)) * (SPEED_LUT_N - 1)
+    i0 = int(x)
+    if i0 >= SPEED_LUT_N - 1:
+        return 1.0
+    f = x - i0
+    return float(lut[i0] * (1.0 - f) + lut[i0 + 1] * f)
+
+
+def speed_at(x: 'float', keys: 'list', duration: 'float',
+             t_in: 'float', t_out: 'float') -> 'float':
+    """归一化时间处的瞬时速度（画曲线用）。"""
+    xs, vs = _speed_curve_samples(keys, duration, t_in, t_out)
+    x = min(1.0, max(0.0, x))
+    for i in range(len(xs) - 1):
+        if xs[i] <= x <= xs[i + 1]:
+            seg = xs[i + 1] - xs[i]
+            if seg <= 0:
+                return vs[i]
+            f = (x - xs[i]) / seg
+            return vs[i] + (vs[i + 1] - vs[i]) * f
+    return vs[-1] if vs else 1.0
+
+
+# ---------------- 速度曲线预设 ----------------
+SPEED_PRESETS = {
+    'uniform': [(0.0, 1.0), (1.0, 1.0)],
+    'slow_start': [(0.0, 0.3), (0.5, 0.75), (1.0, 1.6)],
+    'slow_end': [(0.0, 1.6), (0.5, 0.75), (1.0, 0.3)],
+    's_curve': [(0.0, 0.3), (0.25, 0.6), (0.5, 1.0), (0.75, 1.5), (1.0, 2.2)],
+    'snap': [(0.0, 0.05), (0.75, 0.05), (0.92, 1.2), (1.0, 4.0)],
+}
+
+
+def preset_keys(name: 'str', duration: 'float', t_in: 'float', t_out: 'float') -> 'list':
+    """把预设的归一化关键帧转成绝对时间（秒），供 UI 写入 speed_keys。"""
+    pts = SPEED_PRESETS.get(name) or SPEED_PRESETS['uniform']
+    span = max(1e-6, t_out - t_in)
+    return [(round(t_in + x * span, 4), round(v, 4)) for x, v in pts]
 
 
 def fade_alpha_at(t: 'float', s: 'RenderSettings') -> 'float':
