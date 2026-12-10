@@ -54,7 +54,9 @@ class RenderSettings:
     # 速度曲线采样：[(时间秒, 速度倍数), ...]，按时间升序。
     # 非空时优先于 ease_motion；曲线积分后归一化，保证整段仍走完 100%。
     # 为空 = 用 ease_motion（旧设置文件仍然可读）。
-    speed_keys: 'list' = field(default_factory=list)
+    # 星点与星云各有自己的一条曲线，可以分开调。
+    speed_keys: 'list' = field(default_factory=list)          # 星点
+    bg_speed_keys: 'list' = field(default_factory=list)       # 星云（背景）
     # 入点/出点：动画主体在这段区间内推进（占整段的比例）
     motion_in: 'float' = 0.0           # 从整段第几秒开始运动
     motion_out: 'float' = 0.0          # 到整段第几秒停止（0 = 用 duration）
@@ -106,9 +108,10 @@ def ease(x: 'float', kind: 'str' = 'linear', power: 'float' = 2.0) -> 'float':
     return x
 
 
-def motion_progress(t: 'float', s: 'RenderSettings') -> 'float':
+def motion_progress(t: 'float', s: 'RenderSettings', part: 'str' = 'star') -> 'float':
     """动画主体进度：先按入点/出点裁剪区间，再套缓动曲线。
 
+    part='star' 用星点曲线（speed_keys），part='bg' 用星云曲线（bg_speed_keys）。
     speed_keys 非空时改用速度曲线：对速度做积分再归一化到 1.0，
     这样「哪里快」由曲线高度直接决定，整段仍然走完 100%。
     """
@@ -125,7 +128,11 @@ def motion_progress(t: 'float', s: 'RenderSettings') -> 'float':
         # 往返：0->1->0
         raw = (1.0 - math.cos(raw * math.pi * 2)) / 2.0
         return raw
-    keys = getattr(s, 'speed_keys', None)
+    field = 'bg_speed_keys' if part == 'bg' else 'speed_keys'
+    keys = getattr(s, field, None)
+    if not keys and part == 'bg':
+        # 星云没有单独曲线时跟随星点（旧设置文件的默认行为）
+        keys = getattr(s, 'speed_keys', None)
     if keys:
         return _speed_progress(raw, keys, duration, t_in, t_out)
     return ease(raw, s.ease_motion, s.ease_motion_pow)
@@ -941,7 +948,7 @@ class NebulaRenderer:
         '''把背景图 fit + 按运动 warp 一次，结果被成品/星云/粒子三层共用。'''
         s = self.settings
         framing = framing or s.framing
-        motion = motion_progress(t, s)
+        motion = motion_progress(t, s, 'bg')
         base_src = self._get_starless()
         key = (id(base_src), width, height, framing)
         if self._fitted_cache is not None and self._fitted_cache[0] == key:
@@ -1005,7 +1012,7 @@ class NebulaRenderer:
         if delta:
             return self._extract_delta(width, height, framing)
         duration = max(0.1, s.duration)
-        motion = motion_progress(t, s)
+        motion = motion_progress(t, s, 'star')
         if particle_only:
             _, fit_scale = self._fit(np.zeros_like(self.source), width, height, framing or s.framing)
             # 调用方（全屏预览）会跨线程消费这一帧，不能复用缓冲
@@ -1015,12 +1022,14 @@ class NebulaRenderer:
                 self._draw_sprites(frame, points, perspective, iz, fit_scale, star_size_scale, t)
                 # 星点不得超出底图范围（contain 布局下会画到黑边）
                 self._clip_to_photo(frame, self._photo_rect(
-                    width, height, fit_scale, framing, motion))
+                    width, height, fit_scale, framing,
+                    motion_progress(t, s, 'bg')))
             return self._apply_fade(frame, t, s, duration)
-        frame, fit_scale, motion = self._warp_base(t, width, height, framing)
+        frame, fit_scale, motion_bg = self._warp_base(t, width, height, framing)
         if len(self.particles.xy) and not skip_particles:
             points, perspective, iz = self._compute_points(width, height, fit_scale, motion)
-            rect = self._photo_rect(width, height, fit_scale, framing, motion)
+            # 底图矩形取决于背景自己的运动曲线，不是星点的
+            rect = self._photo_rect(width, height, fit_scale, framing, motion_bg)
             if self._covers_frame(rect, width, height):
                 # 星点是饱和加（黑底区域等于原图），底图铺满画面时
                 # 可以直接把星点画进背景，省掉「清零整层 + 整帧 add」：
@@ -1050,12 +1059,12 @@ class NebulaRenderer:
         width, height = size
         s = self.settings
         duration = max(0.1, s.duration)
-        motion = motion_progress(t, s)
-        base, fit_scale, _ = self._warp_base(t, width, height, framing)
+        motion = motion_progress(t, s, 'star')
+        base, fit_scale, motion_bg = self._warp_base(t, width, height, framing)
         nebula = base
         if len(self.particles.xy):
             points, perspective, iz = self._compute_points(width, height, fit_scale, motion)
-            rect = self._photo_rect(width, height, fit_scale, framing, motion)
+            rect = self._photo_rect(width, height, fit_scale, framing, motion_bg)
             # 预览需要独立的「粒子层」，且这层会跨线程交给 UI 贴图/上传纹理，
             # 所以不能复用缓冲（渲染线程写下一帧时 UI 可能还在读）。
             stars = np.zeros_like(base)
