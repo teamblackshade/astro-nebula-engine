@@ -216,6 +216,8 @@ class MainWindow(QMainWindow):
         self._mask_mode = False
         self._mask_points = []
         self._threshold_manual = False
+        self._particle_mode = 'A'
+        self._detection_img = None
         self._playhead = 0.0
         self._playing = False
         self._dirty = True
@@ -496,6 +498,8 @@ class MainWindow(QMainWindow):
             h, w = self.render_bgr.shape[:2]
             self._set_sub('%d × %d · %d 颗星' % (w, h, n))
             self._set_status('●  已载入 %s' % os.path.basename(self.image_path or ''), M.ACID)
+            if self._particle_mode == 'B':
+                self._render_detection_overlay()
             self._dirty = True
         except Exception as exc:
             self._set_status('●  渲染错误', M.ORANGE)
@@ -557,7 +561,8 @@ class MainWindow(QMainWindow):
         self._last_frames = {'final': final, 'nebula': nebula, 'particle': star}
         self.well_final.set_frame(final)
         self.well_nebula.set_frame(nebula)
-        self.well_particle.set_frame(star)
+        if self._particle_mode == 'A':
+            self.well_particle.set_frame(star)
         for which, fs in list(self._fullscreen.items()):
             try:
                 if fs is not None:
@@ -924,6 +929,14 @@ class MainWindow(QMainWindow):
                              width=96, height=24, font=M.cjk(12))
         self.btn_crop.clicked.connect(self.toggle_crop_mode)
         ch.addWidget(self.btn_crop)
+        self.btn_particle = Pill(text='粒子 A/B', color=M.MAGENTA, solid=False,
+                                 width=88, height=24, font=M.cjk(12))
+        self.btn_particle.clicked.connect(self.toggle_particle_mode)
+        ch.addWidget(self.btn_particle)
+        self.particle_mode_label = QLabel('运动叠加')
+        self.particle_mode_label.setFont(M.cjk(11))
+        self.particle_mode_label.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        ch.addWidget(self.particle_mode_label)
         for text, view in (('全屏 成品', 'final'), ('全屏 星云', 'nebula'),
                            ('全屏 粒子', 'particle')):
             b = Pill(text=text, color=M.CYAN, solid=False, width=88, height=24,
@@ -959,6 +972,56 @@ class MainWindow(QMainWindow):
     def _on_loop_toggled(self, on: bool):
         self.settings.loop_motion = bool(on)
         self._apply_render_settings()
+
+    # ---------- 粒子 A/B：运动叠加 / 星点识别 ----------
+    def toggle_particle_mode(self):
+        self.set_particle_mode('B' if self._particle_mode == 'A' else 'A')
+
+    def set_particle_mode(self, mode: str):
+        self._particle_mode = 'B' if mode == 'B' else 'A'
+        if self._particle_mode == 'A':
+            self.particle_mode_label.setText('运动叠加')
+            if self._last_frames.get('particle') is not None:
+                self.well_particle.set_frame(self._last_frames['particle'])
+            self._set_status('●  粒子处理为运动叠加预览', M.CYAN)
+        else:
+            self.particle_mode_label.setText('星点识别')
+            self._set_status('●  粒子处理为星点识别框', M.ORANGE)
+            self._render_detection_overlay()
+
+    def _render_detection_overlay(self):
+        """粒子窗切到 B：显示星点源图 + 四角括号框出检出的星点。"""
+        src = self.star_bgr if self.star_bgr is not None else self.render_bgr
+        if src is None:
+            return
+        ih, iw = src.shape[:2]
+        dw = min(1100, iw)
+        dh = max(1, int(ih * dw / max(1, iw)))
+        thumb = cv2.resize(src, (dw, dh), interpolation=cv2.INTER_AREA)
+        s = dw / float(iw)
+        bgw = self.render_bgr.shape[1] if self.render_bgr is not None else iw
+        bgh = self.render_bgr.shape[0] if self.render_bgr is not None else ih
+        col = (0x5a, 0xb4, 0xff)   # RGB ffb45a -> BGR
+        if self.renderer is not None:
+            sprites = getattr(self.renderer.particles, 'sprites', None) or []
+            for k, (x, y) in enumerate(self.renderer.particles.xy):
+                R = 4.0
+                if k < len(sprites):
+                    try:
+                        R = float(sprites[k][2])
+                    except Exception:
+                        pass
+                px = int(x * (iw / bgw) * s)
+                py = int(y * (ih / bgh) * s)
+                b = max(4.0, R * s * 1.4)
+                L = min(b, 7.0)
+                for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                    qx = int(round(px + sx * b))
+                    qy = int(round(py + sy * b))
+                    cv2.line(thumb, (qx, qy), (int(round(qx - sx * L)), qy), col, 1)
+                    cv2.line(thumb, (qx, qy), (qx, int(round(qy - sy * L))), col, 1)
+        self._detection_img = thumb
+        self.well_particle.set_frame(thumb)
 
     # ----- 04 导出 -----
     def _combo(self, values, current=None, width=None):
