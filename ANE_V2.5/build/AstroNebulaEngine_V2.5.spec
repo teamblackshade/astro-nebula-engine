@@ -3,18 +3,26 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('ANE2.2_Win版.exe_extracted\\icon.ico', '.'), ('ANE2.2_Win版.exe_extracted\\open.png', '.'), ('ANE2.2_Win版.exe_extracted\\assets', 'assets')]
 binaries = []
-hiddenimports = ['ui_widgets', 'timeline', 'lcars', 'wgl_preview', 'ane.renderer', 'ane.io_fits', 'contact_ui']
+hiddenimports = ['qt_marathon', 'qt_widgets', 'qt_preview', 'qt_timeline', 'qt_render_bridge', 'ane.renderer', 'ane.io_fits']
 tmp_ret = collect_all('imageio_ffmpeg')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-# PyOpenGL 用延迟导入加载平台后端（OpenGL.platform.* / OpenGL.arrays.* / raw.*），
-# 单写 hiddenimports=['OpenGL'] 会漏子模块，打出来的 exe 里 GL 静默失效、
-# 全屏掉到 CPU 贴图（4K 每帧 46ms）。必须 collect_all 全量收。
-tmp_ret = collect_all('OpenGL')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+# Qt 版用纯 QPainter 预览，不再需要 OpenGL / PyOpenGL
+excludes = [
+    'PyQt6.QtQuick', 'PyQt6.QtQml', 'PyQt6.QtPdf', 'PyQt6.QtPdfWidgets',
+    'PyQt6.QtMultimedia', 'PyQt6.QtMultimediaWidgets', 'PyQt6.Qt3DCore',
+    'PyQt6.QtCharts', 'PyQt6.QtDataVisualization', 'PyQt6.QtBluetooth',
+    'PyQt6.QtNfc', 'PyQt6.QtPositioning', 'PyQt6.QtSerialPort',
+    'PyQt6.QtSql', 'PyQt6.QtTest', 'PyQt6.QtDesigner', 'PyQt6.QtHelp',
+    'PyQt6.QtNetwork', 'PyQt6.QtPrintSupport', 'PyQt6.QtDBus',
+    'PyQt6.QtXml', 'PyQt6.QtSensors', 'PyQt6.QtWebChannel',
+    'PyQt6.QtWebSockets', 'PyQt6.QtRemoteObjects', 'PyQt6.QtStateMachine',
+    'PyQt6.QtTextToSpeech', 'PyQt6.QtHttpServer', 'PyQt6.QtSpatialAudio',
+    'tkinter', 'lcars', 'timeline', 'wgl_preview', 'ui_widgets', 'contact_ui',
+]
 
 
 a = Analysis(
-    ['ANE_V2.5\\src\\main.py'],
+    ['ANE_V2.5\\src\\qt_main.py'],
     pathex=['ANE_V2.5\\src', 'build_work\\pylibs'],
     binaries=binaries,
     datas=datas,
@@ -22,7 +30,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=excludes,
     noarchive=False,
     optimize=0,
 )
