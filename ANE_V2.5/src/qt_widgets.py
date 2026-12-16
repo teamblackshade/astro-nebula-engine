@@ -19,11 +19,11 @@ from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 from PyQt6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 
-from qt_marathon import (ACID, FG, F_CN, F_DISPLAY, F_MONO, MUTED, MUTED_TEXT,
-                         ORANGE, PLATE, PLATE2, RULE, VOID, blend, cjk,
-                         display, has_cjk, micro_marks, mono, paint_chamfer,
-                         paint_round, qc, text_width, tick_ruler, tracked_text,
-                         ui_font)
+from qt_marathon import (ACID, CYAN, FG, F_CN, F_DISPLAY, F_MONO, MAGENTA,
+                         MUTED, MUTED_TEXT, ORANGE, PLATE, PLATE2, RULE, VOID,
+                         blend, cjk, display, has_cjk, micro_marks, mono,
+                         paint_chamfer, paint_round, qc, text_width, tick_ruler,
+                         tracked_text, ui_font)
 
 
 class Block(QWidget):
@@ -438,4 +438,106 @@ class Bar(QWidget):
         if self._frac > 0:
             p.fillRect(QRectF(0, 0, r.width() * self._frac, r.height()),
                        qc(self._color))
+        p.end()
+
+
+class VectorPad(QWidget):
+    """速度矢量盘：拖动圆点同时改方向 (dir_x, dir_y) 与速度。
+
+    与 ui_widgets.VectorPad 的语义一致：
+    - 归一化坐标 dx, dy ∈ [-1, 1]
+    - speed = min(max_mag, dist * max_mag)
+    - 右键清零
+    """
+
+    valueChanged = pyqtSignal(float, float, float)   # dx, dy, speed
+
+    PAD = 104
+    MARGIN = 12
+
+    def __init__(self, parent=None, max_mag=1.5, color=CYAN, title='方向 ←→ 速度矢量'):
+        super().__init__(parent)
+        self.max_mag = max_mag
+        self.color = color
+        self.dir_x = 0.0
+        self.dir_y = 0.0
+        self.speed = 0.0
+        self._drag = False
+        self.setFixedSize(self.PAD, self.PAD + 34)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set(self, dx, dy, speed, fire=False):
+        self.dir_x, self.dir_y, self.speed = float(dx), float(dy), float(speed)
+        self.update()
+        if fire:
+            self.valueChanged.emit(self.dir_x, self.dir_y, self.speed)
+
+    def _center(self):
+        return self.PAD / 2, self.PAD / 2 + 16
+
+    def _from_pos(self, pos):
+        cx, cy = self._center()
+        R = self.PAD / 2 - self.MARGIN
+        dx = max(-1.0, min(1.0, (pos.x() - cx) / R))
+        dy = max(-1.0, min(1.0, -(pos.y() - cy) / R))
+        dist = (dx * dx + dy * dy) ** 0.5
+        speed = min(self.max_mag, dist * self.max_mag)
+        self.set(dx, dy, speed, fire=True)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._drag = True
+            self._from_pos(e.position())
+        elif e.button() == Qt.MouseButton.RightButton:
+            self.set(0.0, 0.0, 0.0, fire=True)
+
+    def mouseMoveEvent(self, e):
+        if self._drag:
+            self._from_pos(e.position())
+
+    def mouseReleaseEvent(self, e):
+        self._drag = False
+
+    def paintEvent(self, e):
+        import math
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = self.rect()
+
+        p.setFont(cjk(11, 'Bold'))
+        p.setPen(qc(MUTED_TEXT))
+        p.drawText(QRectF(0, 0, r.width(), 14),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   '方向 → 速度矢量')
+
+        cx, cy = self._center()
+        R = self.PAD / 2 - self.MARGIN
+        # 盘底
+        paint_chamfer(p, QRectF(cx - R - 6, cy - R - 6, (R + 6) * 2, (R + 6) * 2),
+                      8, fill=qc(PLATE), outline=qc(RULE), bw=1)
+        # 十字
+        p.setPen(QPen(qc(RULE), 1))
+        p.drawLine(QPointF(cx - R, cy), QPointF(cx + R, cy))
+        p.drawLine(QPointF(cx, cy - R), QPointF(cx, cy + R))
+        # 圆环
+        p.setPen(QPen(qc(RULE), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), R * 0.5, R * 0.5)
+
+        hx = cx + self.dir_x * R
+        hy = cy - self.dir_y * R
+        p.setPen(QPen(qc(self.color), 3))
+        p.drawLine(QPointF(cx, cy), QPointF(hx, hy))
+        p.setPen(QPen(qc(VOID), 1))
+        p.setBrush(qc(self.color))
+        p.drawEllipse(QPointF(hx, hy), 7, 7)
+
+        ang = math.degrees(math.atan2(self.dir_y, self.dir_x))
+        if ang < 0:
+            ang += 360.0
+        p.setFont(mono(11))
+        p.setPen(qc(self.color))
+        p.drawText(QRectF(0, self.PAD + 18, r.width(), 16),
+                   Qt.AlignmentFlag.AlignCenter,
+                   'θ = %5.1f°   v = %.2f' % (ang, self.speed))
         p.end()

@@ -57,9 +57,14 @@ class RenderBridge(QObject):
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
-    def stop(self):
+    def stop(self, wait: bool = True):
         self._stop.set()
         self._wakeup.set()
+        if wait and self._thread is not None and self._thread.is_alive():
+            try:
+                self._thread.join(timeout=2.0)
+            except Exception:
+                pass
 
     def request(self, t: float, size: tuple, framing: str | None = None):
         """发一个渲染请求。后来的请求覆盖先来的（不排队，避免延迟堆积）。"""
@@ -94,9 +99,15 @@ class RenderBridge(QObject):
                 if self._frame_times:
                     avg = sum(self._frame_times) / len(self._frame_times)
                     self._fps = 1.0 / avg if avg > 0 else 0.0
-                self.frameReady.emit(final, nebula, star, t)
+                try:
+                    self.frameReady.emit(final, nebula, star, t)
+                except RuntimeError:
+                    break
             except Exception as exc:
-                self.errorOccurred.emit('%s: %s' % (type(exc).__name__, exc))
+                try:
+                    self.errorOccurred.emit('%s: %s' % (type(exc).__name__, exc))
+                except RuntimeError:
+                    break
 
 
 class PlaybackClock(QObject):

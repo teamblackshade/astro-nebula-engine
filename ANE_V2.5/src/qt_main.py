@@ -1,36 +1,44 @@
 """AstroNebulaEngine —— PyQt6 主窗口。
 
 结构完全沿用 Tk 版（main.py）：
-- 顶栏：酸绿色带字标 + 状态 + 保存预设 + 常驻进度线
+- 顶栏：酸绿色带字标 + 状态 + 保存/载入预设 + 常驻进度线
 - 主区：三个可拖拽分隔的预览井（成品 / 星云 / 粒子）
 - 底栏：五个检查器页签（01 星场 / 02 运动 / 03 时间 / 04 导出 / 05 蒙版）
-  + 上下可拖的分隔条
 
-视觉零改动。改的只有：
-- 真字重（不是合成粗体）
-- 真 DPI 感知（Qt 原生）
-- 删掉 260 行 WGL hack（QOpenGLWidget 替代）
+所有控件都与 settings 双向接线：
+- 星场参数 → 阈值/星点上限触发重新检测，其余即时重渲染
+- 运动参数 → 8 个滑块 + 速度矢量盘
+- 时间页   → 曲线节点、IN/OUT/FI/FO/BLK 把手、播放/暂停/逐帧/跳转/擦洗、时长、循环
+- 导出页   → 画幅/裁剪方式/分辨率/帧率/编码 + 导出 mp4
+- 蒙版页   → 多边形蒙版 + 权重
 """
 from __future__ import annotations
 
+import json
+import math
 import os
 import sys
+import time
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from PyQt6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import (QColor, QFont, QImage, QKeySequence, QPainter, QPen,
-                         QPixmap, QShortcut)
-from PyQt6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
-                             QMainWindow, QMessageBox, QPushButton, QSizePolicy,
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (QColor, QImage, QKeySequence, QPainter, QPen, QPixmap,
+                         QShortcut)
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog,
+                             QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+                             QMessageBox, QProgressDialog, QSizePolicy,
                              QSplitter, QVBoxLayout, QWidget)
 
+from ane.renderer import RenderSettings, StarMask
 import qt_marathon as M
-from qt_preview import PreviewWell
+from qt_preview import FrameView, PreviewWell
 from qt_render_bridge import PlaybackClock, RenderBridge
-from qt_widgets import Bar, Block, Pill, Readout, SectionTag, Slider
+from qt_timeline import LANE_BG, LANE_STAR, TimelineWidget
+from qt_widgets import (Bar, Block, Pill, Readout, SectionTag, Slider,
+                        VectorPad)
 
 APP_DIR = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 APP_TITLE = 'AstroNebulaEngine · 星图粒子引擎 V2.5'
@@ -42,6 +50,17 @@ INSPECTOR_TABS = [
     ('export', '导出', M.ORANGE),
     ('mask', '蒙版', '#7B5CFF'),
 ]
+
+ENCODING_IDS = {
+    '兼容 MP4 · 哪儿都能播': 'compatible',
+    '高画质 MP4 · 更小体积': 'rgb_high_quality',
+    'RGB 无损 · 精确色彩': 'rgb_lossless',
+}
+ENCODING_HELP = {
+    'rgb_high_quality': '推荐日常导出：文件比无损小，颜色接近原图；并非逐像素一致，部分播放器可能不支持 RGB 编码。',
+    'rgb_lossless': '适合归档或精确调色：解码颜色与渲染画面一致；文件最大，部分播放器可能无法播放。',
+    'compatible': '适合分享和常见播放器：通用性较强；可能有轻微偏色或串色，尤其在红色与星点边缘。',
+}
 
 
 class BandWidget(QWidget):
@@ -60,12 +79,10 @@ class BandWidget(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         w, h = self.width(), self.height()
-        # 左侧直角、右侧切角（与 Tk 版 corners=(0,1,1,0) 一致）
         M.paint_chamfer(p, QRectF(0, 0, w, h), 10,
                         fill=QColor(M.ACID), outline=None,
                         corners=(False, True, True, False))
         M.tracked_text(p, 14, h / 2, self.TEXT, self._font, QColor(M.VOID), 2.0)
-        # 右端编号块（反白，左切角）
         M.paint_chamfer(p, QRectF(w - 42, 0, 42, h), 10,
                         fill=QColor(M.VOID), outline=None,
                         corners=(True, False, False, True))
@@ -79,6 +96,7 @@ class HeaderBar(QWidget):
     """顶栏：字标 + 状态 + 主操作。"""
 
     save_preset = pyqtSignal()
+    load_preset = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -104,6 +122,9 @@ class HeaderBar(QWidget):
         h.addWidget(mid)
         h.addStretch(1)
 
+        self.btn_load = Pill(text='载入预设', color=M.CYAN, width=104, height=28)
+        self.btn_load.clicked.connect(self.load_preset.emit)
+        h.addWidget(self.btn_load)
         self.btn_save = Pill(text='保存预设', color=M.ACID, width=112, height=28)
         self.btn_save.clicked.connect(self.save_preset.emit)
         h.addWidget(self.btn_save)
@@ -128,7 +149,6 @@ class InspectorPanel(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(4)
 
-        # 页签行
         tabbar = QWidget()
         tabbar.setFixedHeight(28)
         th = QHBoxLayout(tabbar)
@@ -150,7 +170,6 @@ class InspectorPanel(QWidget):
         th.addWidget(hint)
         v.addWidget(tabbar)
 
-        # 页面容器
         self._host = QWidget()
         v.addWidget(self._host, 1)
         self._pages = {}
@@ -176,27 +195,43 @@ class InspectorPanel(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        from ane.renderer import RenderSettings, StarMask, FPS_VALUES, RESOLUTION_VALUES
+
         self.setWindowTitle(APP_TITLE)
         self.resize(1560, 940)
         self.setMinimumSize(1340, 760)
         self.setStyleSheet('QMainWindow{background:%s}' % M.VOID)
 
-        self.settings = None
+        self.settings = RenderSettings()
         self.renderer = None
         self.image_bgr = None
+        self.render_bgr = None
         self.star_bgr = None
         self.image_path = None
-        # 播放头初始值放在动画中段：t=0 时淡入还没开始，画面是全黑的，
-        # 会让用户以为载入失败。放在 40% 处能立刻看到画面。
+        self.star_path = None
+        self.mask = StarMask()
+        self.crop_rect = None
+        self._crop_mode = False
+        self._crop_drag = None
+        self._mask_mode = False
+        self._mask_points = []
+        self._threshold_manual = False
         self._playhead = 0.0
         self._playing = False
-        self._load_path = None
+        self._dirty = True
+        self.sliders = {}
+        self.pads = {}
+        self._entries = {}
+        self._combos = {}
+        self._last_frames = {}
+        self._fps_values = FPS_VALUES
+        self._res_values = RESOLUTION_VALUES
 
         # 渲染桥：后台线程 + 结果回传
         self.bridge = RenderBridge(self)
         self.bridge.frameReady.connect(self._on_frame)
         self.bridge.errorOccurred.connect(self._on_render_error)
-        self.clock = PlaybackClock(self, duration=6.0)
+        self.clock = PlaybackClock(self, duration=self.settings.duration)
         self.clock.tick.connect(self._on_clock_tick)
 
         root = QWidget()
@@ -205,9 +240,9 @@ class MainWindow(QMainWindow):
         v.setContentsMargins(10, 0, 10, 8)
         v.setSpacing(0)
 
-        # ---- 顶栏 ----
         self.header = HeaderBar()
         self.header.save_preset.connect(self.save_preset)
+        self.header.load_preset.connect(self.load_preset)
         v.addWidget(self.header)
 
         # 常驻导出进度（2px 细线）
@@ -227,7 +262,6 @@ class MainWindow(QMainWindow):
             'QSplitter::handle:hover{background:%s;}'
             % (M.VOID, M.ACID))
 
-        # 预览区
         self.stage = QWidget()
         sv = QVBoxLayout(self.stage)
         sv.setContentsMargins(0, 0, 0, 0)
@@ -238,7 +272,7 @@ class MainWindow(QMainWindow):
         tools.setFixedHeight(24)
         th = QHBoxLayout(tools)
         th.setContentsMargins(8, 0, 8, 0)
-        th.setSpacing(12)
+        th.setSpacing(8)
         self.file_label = QLabel('支持 JPG / PNG / TIFF / BMP / FITS')
         self.file_label.setFont(M.cjk(12))
         self.file_label.setStyleSheet('color:%s;background:%s;padding:2px 6px;'
@@ -249,6 +283,10 @@ class MainWindow(QMainWindow):
         self.star_label.setStyleSheet('color:%s;background:%s;padding:2px 6px;'
                                       % (M.MUTED_TEXT, M.PLATE))
         th.addWidget(self.star_label)
+        self.btn_star = Pill(text='载入星点图', color=M.CYAN, width=94, height=20,
+                             font=M.cjk(11), padx=6)
+        self.btn_star.clicked.connect(self.load_star_image)
+        th.addWidget(self.btn_star)
         th.addStretch(1)
         self.fps_label = QLabel('PREVIEW  -- FPS')
         self.fps_label.setFont(M.mono(12, 'Medium'))
@@ -267,6 +305,13 @@ class MainWindow(QMainWindow):
         self.well_nebula = PreviewWell('星云', M.CYAN, kind='nebula')
         self.well_particle = PreviewWell('粒子', M.MAGENTA, kind='particle')
         self.well_final.loadRequested.connect(self.load_background)
+        self.well_final.fullscreenRequested.connect(lambda: self.open_fullscreen('final'))
+        self.well_nebula.fullscreenRequested.connect(lambda: self.open_fullscreen('nebula'))
+        self.well_particle.fullscreenRequested.connect(lambda: self.open_fullscreen('particle'))
+        self.well_particle.loadRequested.connect(self.load_star_image)
+        self.well_final.filesDropped.connect(lambda ps: self.load_background(ps[0]))
+        self.well_nebula.filesDropped.connect(lambda ps: self.load_background(ps[0]))
+        self.well_particle.filesDropped.connect(lambda ps: self.load_star_image(ps[0]))
         for w, stretch in ((self.well_final, 2), (self.well_nebula, 1),
                            (self.well_particle, 1)):
             self.hsplit.addWidget(w)
@@ -287,6 +332,12 @@ class MainWindow(QMainWindow):
         self.vsplit.setSizes([600, 330])
         v.addWidget(self.vsplit, 1)
 
+        # 预览井的鼠标事件：裁切 / 蒙版
+        self.well_final.view.mousePressEvent = self._final_view_press
+        self.well_final.view.mouseMoveEvent = self._final_view_move
+        self.well_final.view.mouseReleaseEvent = self._final_view_release
+        self.well_final.view.mouseDoubleClickEvent = self._final_view_double
+
         # 快捷键
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._on_space)
         QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self._step_frame(-1))
@@ -295,74 +346,39 @@ class MainWindow(QMainWindow):
         self.bridge.start()
         self._preview_timer = QTimer(self)
         self._preview_timer.setInterval(33)
-        self._preview_timer.timeout.connect(self._request_preview)
+        self._preview_timer.timeout.connect(self._on_tick_timer)
         self._preview_timer.start()
+        self._rebuild_job = None
+        self._fullscreen = {}
 
-    # ---------- 渲染 ----------
-    def load_background(self, path: str | None = None):
-        """载入背景图并建渲染器。"""
-        from PyQt6.QtWidgets import QFileDialog
-        if path is None:
-            path, _ = QFileDialog.getOpenFileName(
-                self, '载入星云背景图', '',
-                '图片 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.fits);;所有文件 (*)')
-        if not path:
-            return
-        try:
-            from ane.io_fits import load_fits_to_bgr
-            from ane.renderer import NebulaRenderer, RenderSettings
+    # ---------- 状态 ----------
+    def _set_status(self, text, color=None):
+        self.header.set_status(text, color)
 
-            ext = os.path.splitext(path)[1].lower()
-            if ext in ('.fits', '.fit', '.fts'):
-                img = load_fits_to_bgr(path)
-            else:
-                # 中文路径必须走 imdecode
-                data = np.fromfile(path, dtype=np.uint8)
-                img = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
-            if img is None:
-                QMessageBox.warning(self, '载入失败', '无法解码：%s' % path)
-                return
+    def _set_sub(self, text, color=None):
+        self.header.set_sub(text, color)
 
-            self.image_bgr = img
-            self.image_path = path
-            self.settings = RenderSettings()
-
-            # 自动查找同名星点图：ic1848-base.png -> ic1848-stars.png
-            star_path = self._find_star_image(path)
-            self.star_bgr = None
-            if star_path:
-                try:
-                    sdata = np.fromfile(star_path, dtype=np.uint8)
-                    self.star_bgr = cv2.imdecode(sdata, cv2.IMREAD_COLOR) if sdata.size else None
-                except Exception:
-                    self.star_bgr = None
-
-            self.renderer = NebulaRenderer(img, self.settings,
-                                           star_image_bgr=self.star_bgr)
-            self.renderer.detect_particles()
-            self.bridge.set_renderer(self.renderer)
-
-            # 播放头放到动画中段，避开 t=0 的全黑淡入
-            self.clock.set_duration(self.settings.duration)
-            self._playhead = self.settings.duration * 0.4
-            self.clock.seek(self._playhead)
-
-            h, w = img.shape[:2]
-            n_stars = len(self.renderer.particles.xy)
-            self.header.set_status('●  已载入 %s' % os.path.basename(path), M.ACID)
-            self.header.set_sub('%d × %d · %d 颗星' % (w, h, n_stars))
-            self.file_label.setText('%s · %d × %d' % (os.path.basename(path), w, h))
-            if self.star_bgr is not None:
-                self.star_label.setText('星点图：%s' % os.path.basename(star_path))
-            else:
-                self.star_label.setText('星点图：未找到（已从背景图检测 %d 颗）' % n_stars)
+    def _on_tick_timer(self):
+        """空闲时有脏标记就刷新预览（播放时由 clock.tick 驱动）。"""
+        if self._dirty and not self._playing:
+            self._dirty = False
             self._request_preview()
-        except Exception as exc:
-            QMessageBox.critical(self, '载入失败', '%s: %s' % (type(exc).__name__, exc))
+
+    # ---------- 载入 ----------
+    @staticmethod
+    def _decode_image(path):
+        ext = os.path.splitext(path)[1].lower()
+        try:
+            if ext in ('.fits', '.fit', '.fts'):
+                from ane.io_fits import load_fits_to_bgr
+                return load_fits_to_bgr(path)
+            data = np.fromfile(path, dtype=np.uint8)
+            return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+        except Exception:
+            return None
 
     @staticmethod
     def _find_star_image(path: str) -> str | None:
-        """找同名星点图：xxx-base.png -> xxx-stars.png，也试 xxx_stars.png。"""
         d = os.path.dirname(path)
         base = os.path.basename(path)
         stem, ext = os.path.splitext(base)
@@ -377,39 +393,263 @@ class MainWindow(QMainWindow):
                 return full
         return None
 
+    def load_background(self, path: str | None = None):
+        from PyQt6.QtWidgets import QFileDialog
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(
+                self, '载入星云背景图', '',
+                '图片 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.fits);;所有文件 (*)')
+        if not path:
+            return
+        img = self._decode_image(path)
+        if img is None:
+            QMessageBox.warning(self, '载入失败', '无法解码：%s' % path)
+            return
+
+        self.image_bgr = img
+        self.render_bgr = img
+        self.image_path = path
+        self.crop_rect = None
+        self._crop_mode = False
+        self._playhead = 0.0
+
+        # 自动查找同名星点图
+        self.star_bgr = None
+        self.star_path = None
+        star_path = self._find_star_image(path)
+        if star_path:
+            s_img = self._decode_image(star_path)
+            if s_img is not None:
+                self.star_bgr = s_img
+                self.star_path = star_path
+
+        # 阈值自动建议（未手动改过时）
+        if not self._threshold_manual:
+            try:
+                from ane.renderer import NebulaRenderer
+                th = NebulaRenderer.suggest_threshold(img, int(self.settings.max_stars))
+                self.settings.threshold = int(th)
+                if 'threshold' in self.sliders:
+                    self.sliders['threshold'].set_value(th, fire=False)
+            except Exception:
+                pass
+
+        self._rebuild_renderer()
+        self._push_settings_to_widgets()
+
+        # 播放头放到动画中段，避开 t=0 的全黑淡入
+        self.clock.set_duration(self.settings.duration)
+        self._playhead = self.settings.duration * 0.4
+        if hasattr(self, 'timeline'):
+            self.timeline.set_duration(self.settings.duration)
+            self.timeline.reload_from_settings(self.settings)
+            self.timeline.set_position(self._playhead)
+        self.clock.seek(self._playhead)
+
+        h, w = img.shape[:2]
+        self._set_status('●  已载入 %s' % os.path.basename(path), M.ACID)
+        self.file_label.setText('%s · %d × %d' % (os.path.basename(path), w, h))
+        if self.star_bgr is not None:
+            self.star_label.setText('星点图：%s' % os.path.basename(star_path))
+        else:
+            self.star_label.setText('星点图：未找到（已从背景图检测）')
+        self._update_output_size_label()
+        self._update_crop_info()
+        self._dirty = True
+        self._request_preview()
+
+    def load_star_image(self, path: str | None = None):
+        from PyQt6.QtWidgets import QFileDialog
+        if path is None:
+            if self.image_bgr is None:
+                QMessageBox.information(self, '载入星点图', '请先载入背景图。')
+                return
+            path, _ = QFileDialog.getOpenFileName(
+                self, '选择星点图', '',
+                '图片 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.fits);;所有文件 (*)')
+        if not path:
+            return
+        img = self._decode_image(path)
+        if img is None:
+            QMessageBox.warning(self, '载入失败', '无法解码：%s' % path)
+            return
+        self.star_bgr = img
+        self.star_path = path
+        h, w = img.shape[:2]
+        self.star_label.setText('星点图：%s · %d × %d' % (os.path.basename(path), w, h))
+        if self.image_bgr is not None:
+            self._rebuild_renderer()
+
+    def _rebuild_renderer(self):
+        """（重新）创建渲染器 —— 阈值/星点上限/蒙版/裁切变化时调用。"""
+        if self.render_bgr is None:
+            return
+        from ane.renderer import NebulaRenderer
+        try:
+            self._set_status('●  正在分析星点…', M.ORANGE)
+            r = NebulaRenderer(self.render_bgr, self.settings,
+                               star_image_bgr=self.star_bgr, mask=self.mask)
+            r.detect_particles()
+            self.renderer = r
+            self.bridge.set_renderer(r)
+            n = len(r.particles.xy)
+            h, w = self.render_bgr.shape[:2]
+            self._set_sub('%d × %d · %d 颗星' % (w, h, n))
+            self._set_status('●  已载入 %s' % os.path.basename(self.image_path or ''), M.ACID)
+            self._dirty = True
+        except Exception as exc:
+            self._set_status('●  渲染错误', M.ORANGE)
+            self._set_sub('%s: %s' % (type(exc).__name__, exc), M.ORANGE)
+
+    # ---------- 设置应用 ----------
+    def _apply_render_settings(self):
+        if self.renderer is None:
+            return
+        self.renderer.settings = self.settings
+        self.renderer._sprite_cache = None
+        self.renderer._delta_cache = None
+        self.renderer._spike_cache = {}
+        self._dirty = True
+
+    def _schedule_rebuild(self):
+        """阈值 / 星点上限变化：延迟 120ms 后重新检测，避免拖动时连续重算。"""
+        if self._rebuild_job is not None:
+            try:
+                self._rebuild_job.stop()
+            except Exception:
+                pass
+        from PyQt6.QtCore import QTimer
+        self._rebuild_job = QTimer(self)
+        self._rebuild_job.setSingleShot(True)
+        self._rebuild_job.timeout.connect(self._do_rebuild)
+        self._rebuild_job.start(120)
+
+    def _do_rebuild(self):
+        self._rebuild_job = None
+        if self.image_bgr is not None:
+            self._rebuild_renderer()
+            self._request_preview()
+
+    def _push_settings_to_widgets(self):
+        """把 settings 的值推回滑块/矢量盘。"""
+        s = self.settings
+        for key, sl in self.sliders.items():
+            try:
+                sl.set_value(getattr(s, key), fire=False)
+            except Exception:
+                pass
+        for g, (pad, xk, yk, sk) in self.pads.items():
+            pad.set(getattr(s, xk), getattr(s, yk), getattr(s, sk), fire=False)
+        if 'duration' in self._entries:
+            self._entries['duration'].setText('%g' % s.duration)
+
+    # ---------- 预览渲染 ----------
     def _request_preview(self):
         if self.renderer is None:
             return
-        # 预览尺寸跟随成品井的实际像素尺寸
         w = max(320, self.well_final.view.width())
         h = max(180, self.well_final.view.height())
-        # 上限 1280：再大对预览没有意义，只会拖慢
         scale = min(1.0, 1280.0 / max(w, h))
         size = (max(2, int(w * scale)), max(2, int(h * scale)))
         self.bridge.request(self._playhead, size)
 
     def _on_frame(self, final, nebula, star, t):
+        self._last_frames = {'final': final, 'nebula': nebula, 'particle': star}
         self.well_final.set_frame(final)
         self.well_nebula.set_frame(nebula)
         self.well_particle.set_frame(star)
+        for which, fs in list(self._fullscreen.items()):
+            try:
+                if fs is not None:
+                    fs.set_frame(self._last_frames.get(which))
+            except Exception:
+                pass
         fps = self.bridge.fps
         if fps > 0:
             self.fps_label.setText('GPU  PREVIEW  %.0f FPS' % fps)
 
     def _on_render_error(self, msg: str):
-        self.header.set_status('●  渲染错误', M.ORANGE)
-        self.header.set_sub(msg[:80], M.ORANGE)
+        self._set_status('●  渲染错误', M.ORANGE)
+        self._set_sub(msg[:80], M.ORANGE)
 
+    # ---------- 播放 ----------
     def _on_clock_tick(self, t: float):
         self._playhead = t
+        if hasattr(self, 'timeline'):
+            self.timeline.set_position(t)
         self._request_preview()
 
-    def _on_space(self):
+    def _toggle_play(self):
+        if self.renderer is None:
+            return
         self._playing = not self._playing
         if self._playing:
+            self.clock.seek(self._playhead)
             self.clock.play()
         else:
             self.clock.pause()
+        if hasattr(self, 'timeline'):
+            self.timeline.set_playing(self._playing)
+
+    def _stop_play(self):
+        if self._playing:
+            self._playing = False
+            self.clock.pause()
+            if hasattr(self, 'timeline'):
+                self.timeline.set_playing(False)
+
+    def _on_space(self):
+        self._toggle_play()
+
+    def _on_seek(self, t: float, phase: str = 'move'):
+        self._playhead = max(0.0, min(self.settings.duration, float(t)))
+        if phase == 'start':
+            self._stop_play()
+        if hasattr(self, 'timeline'):
+            self.timeline.position = self._playhead
+            self.timeline.timecode.setText(self.timeline._tc(self._playhead))
+            self.timeline.canvas.update()
+        self._request_preview()
+
+    def _step_frame(self, delta: int):
+        if self.renderer is None:
+            return
+        fps = max(1.0, float(self.settings.fps or 30))
+        self._stop_play()
+        self._playhead = max(0.0, min(self.settings.duration,
+                                     self._playhead + delta / fps))
+        if hasattr(self, 'timeline'):
+            self.timeline.set_position(self._playhead)
+        self._request_preview()
+
+    def _jump_to(self, t: float):
+        self._playhead = max(0.0, min(self.settings.duration, float(t)))
+        if hasattr(self, 'timeline'):
+            self.timeline.set_position(self._playhead)
+        self._request_preview()
+
+    # ---------- 时间线回调 ----------
+    def _on_timeline_changed(self):
+        tl = self.timeline
+        s = self.settings
+        d = max(0.1, s.duration)
+        h = tl._h
+        for k in h:
+            h[k] = min(d, max(0.0, h[k]))
+        s.motion_in = h['motion_in']
+        s.motion_out = 0.0 if abs(h['motion_out'] - d) < 0.02 else h['motion_out']
+        s.fade_in = h['fade_in']
+        s.fade_out = 0.0 if abs(h['fade_out'] - d) < 0.02 else d - h['fade_out']
+        s.fade_to_black = 0.0 if abs(h['fade_to_black'] - d) < 0.02 else d - h['fade_to_black']
+        if s.motion_out > 0 and s.motion_out <= s.motion_in:
+            s.motion_out = min(d, s.motion_in + 0.1)
+            h['motion_out'] = s.motion_out
+        s.speed_keys = tl.keys(LANE_STAR)
+        s.bg_speed_keys = tl.keys(LANE_BG)
+        self._apply_render_settings()
+        self._dirty = True
+        if not self._playing:
+            self._request_preview()
 
     # ---------- 检查器页 ----------
     def _build_inspector_pages(self):
@@ -438,194 +678,961 @@ class MainWindow(QMainWindow):
             'mask': '蒙版',
         }.get(key, key)
 
+    def _slider(self, parent_layout, label: str, key: str, low, high, step,
+                default, color, sub='') -> Slider:
+        s = Slider(label=label, low=low, high=high, step=step,
+                   default=default, color=color, sub=sub)
+        s.valueChanged.connect(lambda v, k=key: self._on_slider(k, v))
+        parent_layout.addWidget(s)
+        self.sliders[key] = s
+        return s
+
+    def _subhead(self, parent_layout, text: str, color, cn=''):
+        tag = SectionTag(text=text, color=color, cn=cn)
+        parent_layout.addWidget(tag)
+        return tag
+
     def _fill_page(self, key: str, body: QVBoxLayout):
         if key == 'stars':
-            cols = QHBoxLayout()
-            cols.setSpacing(16)
-            self._star_cols = []
-            for _ in range(3):
-                c = QWidget()
-                cv = QVBoxLayout(c)
-                cv.setContentsMargins(0, 0, 0, 0)
-                cv.setSpacing(2)
-                cv.addStretch(1)
-                cols.addWidget(c, 1)
-                self._star_cols.append(c)
-            body.addLayout(cols)
-            self._slider(self._star_cols[0], '亮度阈值', 30, 250, 1, 150,
-                         M.ACID, '越高星越少')
-            self._slider(self._star_cols[0], '星点上限', 0, 3000, 10, 900,
-                         M.ACID, '0 = 不限')
-            self._slider(self._star_cols[1], '最小半径', 1, 10, 1, 2,
-                         M.ACID, 'px')
-            self._slider(self._star_cols[1], '最大半径', 1, 20, 1, 5,
-                         M.ACID, 'px')
-            self._slider(self._star_cols[2], '闪烁', 0, 1, 0.05, 0,
-                         M.ACID, '0 = 恒定')
-            self._slider(self._star_cols[2], '星芒', 0, 1, 0.05, 0,
-                         M.ACID, '0 = 无')
+            self._build_stars_page(body)
         elif key == 'motion':
-            row = QHBoxLayout()
-            row.setSpacing(18)
-            self._motion_cols = []
-            for _ in range(2):
-                c = QWidget()
-                cv = QVBoxLayout(c)
-                cv.setContentsMargins(0, 0, 0, 0)
-                cv.setSpacing(2)
-                cv.addStretch(1)
-                row.addWidget(c, 1)
-                self._motion_cols.append(c)
-            body.addLayout(row)
-            left = self._motion_cols[0]
-            right = self._motion_cols[1]
-            self._subhead(left, '星点运动', M.CYAN, '独立曲线')
-            for name, lo, hi, st, dv, unit in (
-                    ('速度', 0, 1.5, 0.05, 0.28, '×'),
-                    ('旋转', -45, 45, 1, 0, '°'),
-                    ('初始 X', -1000, 1000, 5, 0, 'px'),
-                    ('初始 Y', -1000, 1000, 5, 0, 'px')):
-                self._slider(left, name, lo, hi, st, dv, M.CYAN, unit)
-            self._subhead(right, '星云运动', M.MAGENTA, '独立曲线')
-            for name, lo, hi, st, dv, unit in (
-                    ('速度', 0, 1.0, 0.05, 0.18, '×'),
-                    ('旋转', -30, 30, 1, 0, '°'),
-                    ('初始 X', -500, 500, 5, 0, 'px'),
-                    ('初始 Y', -500, 500, 5, 0, 'px')):
-                self._slider(right, name, lo, hi, st, dv, M.MAGENTA, unit)
+            self._build_motion_page(body)
         elif key == 'timing':
-            from qt_timeline import TimelineWidget
-            self.timeline = TimelineWidget()
-            body.addWidget(self.timeline, 1)
+            self._build_timing_page(body)
         elif key == 'export':
             self._build_export_page(body)
         elif key == 'mask':
-            tip = QLabel('在「成品预览」上双击添加蒙版区域，右键删除。\n'
-                         '权重 < 1 抑制该处星点，> 1 增强。')
-            tip.setFont(M.cjk(12))
-            tip.setWordWrap(True)
-            tip.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
-            body.addWidget(tip)
-            body.addStretch(1)
+            self._build_mask_page(body)
 
-    def _build_export_page(self, body: QVBoxLayout):
-        from PyQt6.QtWidgets import QComboBox, QLineEdit
-        grid = QWidget()
-        g = QVBoxLayout(grid)
-        g.setContentsMargins(0, 0, 0, 0)
-        g.setSpacing(6)
+    # ----- 01 星场 -----
+    def _build_stars_page(self, body: QVBoxLayout):
+        cols = QHBoxLayout()
+        cols.setSpacing(16)
+        col_widgets = []
+        for _ in range(3):
+            c = QWidget()
+            cv = QVBoxLayout(c)
+            cv.setContentsMargins(0, 0, 0, 0)
+            cv.setSpacing(2)
+            cols.addWidget(c, 1)
+            col_widgets.append(c)
+        body.addLayout(cols)
+        c0, c1, c2 = col_widgets
+        self._slider(c0.layout(), '亮度阈值', 'threshold', 30, 250, 1,
+                     self.settings.threshold, M.ACID, '越高星越少')
+        self._slider(c0.layout(), '星点上限', 'max_stars', 0, 3000, 10,
+                     self.settings.max_stars, M.ACID, '0 = 不限')
+        self._slider(c1.layout(), '最小半径', 'min_radius', 1, 10, 1,
+                     self.settings.min_radius, M.ACID, 'px')
+        self._slider(c1.layout(), '最大半径', 'max_radius', 1, 20, 1,
+                     self.settings.max_radius, M.ACID, 'px')
+        self._slider(c2.layout(), '闪烁', 'twinkle', 0, 1, 0.05,
+                     self.settings.twinkle, M.ACID, '0 = 恒定')
+        self._slider(c2.layout(), '星芒', 'spikes', 0, 1, 0.05,
+                     self.settings.spikes, M.ACID, '0 = 无')
 
-        rows = [
-            ('画幅', ['SOURCE', '16:9', '9:16', '1:1']),
-            ('裁剪方式', ['COVER', 'CONTAIN', 'STRETCH']),
-            ('分辨率', ['SOURCE', '720p', '1080p', '1440p', '2160p', 'CUSTOM']),
-        ]
-        self._combos = {}
-        for label, values in rows:
-            r = QWidget()
-            rh = QHBoxLayout(r)
-            rh.setContentsMargins(0, 0, 0, 0)
-            rh.setSpacing(10)
-            lab = QLabel(label)
-            lab.setFont(M.cjk(12))
-            lab.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
-            lab.setFixedWidth(70)
-            rh.addWidget(lab)
-            cb = QComboBox()
-            cb.addItems(values)
-            cb.setFont(M.mono(12))
-            cb.setStyleSheet(
-                'QComboBox{background:%s;color:%s;border:1px solid %s;'
-                'padding:3px 8px;}'
-                'QComboBox:hover{border-color:%s;}'
-                'QComboBox::drop-down{border:none;width:18px;}'
-                'QComboBox QAbstractItemView{background:%s;color:%s;'
-                'selection-background-color:%s;selection-color:%s;}'
-                % (M.PLATE2, M.FG, M.RULE, M.ACID, M.PLATE2, M.FG, M.ACID, M.VOID))
-            rh.addWidget(cb, 1)
-            self._combos[label] = cb
-            g.addWidget(r)
+        # 星芒数 4 / 6
+        srow = QWidget()
+        sh = QHBoxLayout(srow)
+        sh.setContentsMargins(0, 4, 0, 0)
+        sh.setSpacing(5)
+        lbl = QLabel('星芒数')
+        lbl.setFont(M.cjk(12, 'Bold'))
+        lbl.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        sh.addWidget(lbl)
+        self._spike_btns = {}
+        for n in (4, 6):
+            b = Pill(text=str(n), color=M.CYAN, solid=False, width=26,
+                     height=20, font=M.display(14, 'SemiBold Condensed'),
+                     bg=M.PLATE2, padx=4)
+            b.clicked.connect(lambda v=n: self._set_spike_count(v))
+            sh.addWidget(b)
+            self._spike_btns[n] = b
+        sh.addStretch(1)
+        c2.layout().addWidget(srow)
+        self._refresh_spike_btns()
 
-        body.addWidget(grid)
-        export_btn = Pill(text='导出视频', color=M.ACID, solid=True,
-                          width=140, height=32, font=M.cjk(13, 'Bold'))
-        export_btn.clicked.connect(self.export_video)
-        body.addWidget(export_btn)
-        body.addStretch(1)
+        tip = QLabel('阈值越高 → 只保留最亮的星；\n'
+                     '半径按亮度连续映射，不会跳变。\n'
+                     '闪烁默认 0：画面 100% 是原图抠出的真实星光。')
+        tip.setFont(M.cjk(11))
+        tip.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        c2.layout().addWidget(tip)
+        for c in col_widgets:
+            c.layout().addStretch(1)
 
-    def _slider(self, parent: QWidget, label: str, low, high, step, default,
-                color, sub='') -> Slider:
-        s = Slider(label=label, low=low, high=high, step=step,
-                   default=default, color=color, sub=sub)
-        lay = parent.layout()
-        # 插在 stretch 之前，让滑块贴顶排列
-        lay.insertWidget(lay.count() - 1, s)
-        return s
-
-    def _subhead(self, parent: QWidget, text: str, color, cn=''):
-        tag = SectionTag(text=text, color=color, cn=cn)
-        lay = parent.layout()
-        lay.insertWidget(lay.count() - 1, tag)
-        return tag
-
-    # ---------- 行为 ----------
-    def _step_frame(self, delta: int):
-        if self.renderer is None:
-            return
-        fps = max(1.0, float(self.settings.fps if self.settings else 30))
-        self._playhead = max(0.0, min(self.clock.duration,
-                                     self._playhead + delta / fps))
-        self.clock.seek(self._playhead)
+    def _set_spike_count(self, n: int):
+        self.settings.spike_count = int(n)
+        self._refresh_spike_btns()
+        self._apply_render_settings()
         self._request_preview()
 
-    def save_preset(self):
-        """保存预设为 .ane.json。"""
-        from PyQt6.QtWidgets import QFileDialog
-        if self.settings is None:
+    def _refresh_spike_btns(self):
+        cur = int(getattr(self.settings, 'spike_count', 4))
+        for n, b in getattr(self, '_spike_btns', {}).items():
+            b.set_active(n == cur)
+
+    # ----- 02 运动 -----
+    def _build_motion_page(self, body: QVBoxLayout):
+        row = QHBoxLayout()
+        row.setSpacing(18)
+        self._motion_cols = []
+        for _ in range(2):
+            c = QWidget()
+            cv = QVBoxLayout(c)
+            cv.setContentsMargins(0, 0, 0, 0)
+            cv.setSpacing(2)
+            row.addWidget(c, 1)
+            self._motion_cols.append(c)
+        body.addLayout(row)
+
+        self._build_motion_group(
+            self._motion_cols[0], '星点运动', M.CYAN,
+            xk='star_dir_x', yk='star_dir_y', sk='star_speed', smax=1.5,
+            defs=[
+                ('初始 X', 'star_offset_x', -1000, 1000, 5, '水平 px'),
+                ('初始 Y', 'star_offset_y', -1000, 1000, 5, '垂直 px'),
+                ('初始缩放', 'star_zoom', -0.9, 2, 0.05, '×'),
+                ('推进', 'star_dir_z', -1, 1, 0.05, '远 / 近'),
+                ('旋转', 'star_rotation', -45, 45, 1, '°'),
+            ])
+        self._build_motion_group(
+            self._motion_cols[1], '星云运动', M.MAGENTA,
+            xk='bg_dir_x', yk='bg_dir_y', sk='bg_speed', smax=1.0,
+            defs=[
+                ('初始 X', 'bg_offset_x', -500, 500, 5, '水平 px'),
+                ('初始 Y', 'bg_offset_y', -500, 500, 5, '垂直 px'),
+                ('初始缩放', 'bg_zoom', -0.6, 1.5, 0.05, '×'),
+                ('推进', 'bg_dir_z', -1, 1, 0.05, '远 / 近'),
+                ('旋转', 'bg_rotation', -30, 30, 1, '°'),
+            ])
+
+    def _build_motion_group(self, col, title, color, xk, yk, sk, smax, defs):
+        self._subhead(col.layout(), title, color, '独立曲线')
+        content = QWidget()
+        ch = QHBoxLayout(content)
+        ch.setContentsMargins(0, 0, 0, 0)
+        ch.setSpacing(10)
+        pad = VectorPad(max_mag=smax, color=color)
+        pad.valueChanged.connect(lambda dx, dy, sp, g=title: self._on_pad(dx, dy, sp, xk, yk, sk))
+        ch.addWidget(pad, 0, Qt.AlignmentFlag.AlignTop)
+
+        grid = QWidget()
+        gh = QHBoxLayout(grid)
+        gh.setContentsMargins(0, 0, 0, 0)
+        gh.setSpacing(8)
+        sub_cols = []
+        for _ in range(3):
+            c = QWidget()
+            cv = QVBoxLayout(c)
+            cv.setContentsMargins(0, 0, 0, 0)
+            cv.setSpacing(2)
+            gh.addWidget(c, 1)
+            sub_cols.append(c)
+        ch.addWidget(grid, 1)
+        col.layout().addWidget(content)
+
+        all_defs = list(defs) + [
+            ('水平位置', xk, -1, 1, 0.05, '左 / 右'),
+            ('垂直位置', yk, -1, 1, 0.05, '上 / 下'),
+            ('速度', sk, 0, smax, 0.05, '×'),
+        ]
+        for i, (label, key, lo, hi, st, unit) in enumerate(all_defs):
+            self._slider(sub_cols[i % 3].layout(), label, key, lo, hi, st,
+                         getattr(self.settings, key), color, unit)
+        self.pads[title] = (pad, xk, yk, sk)
+        for c in sub_cols:
+            c.layout().addStretch(1)
+        col.layout().addStretch(1)
+
+    def _on_slider(self, key: str, value: float):
+        s = self.settings
+        if key == 'duration':
+            return
+        if key in ('min_radius', 'max_radius', 'twinkle', 'spikes'):
+            setattr(s, key, float(value))
+        elif key == 'threshold':
+            s.threshold = int(value)
+            self._threshold_manual = True
+            self._schedule_rebuild()
+            return
+        elif key == 'max_stars':
+            s.max_stars = int(value)
+            self._schedule_rebuild()
+            return
+        else:
+            try:
+                cur = getattr(s, key)
+                setattr(s, key, type(cur)(value) if isinstance(cur, bool) else float(value))
+            except Exception:
+                setattr(s, key, value)
+        self._apply_render_settings()
+        self._request_preview()
+
+    def _on_pad(self, dx, dy, sp, xk, yk, sk):
+        """矢量盘拖动：同步 3 个滑块并应用。"""
+        for key, val in ((xk, dx), (yk, dy), (sk, sp)):
+            if key in self.sliders:
+                self.sliders[key].set_value(val, fire=False)
+            setattr(self.settings, key, float(val))
+        self._apply_render_settings()
+        self._request_preview()
+
+    # ----- 03 时间 -----
+    def _build_timing_page(self, body: QVBoxLayout):
+        self.timeline = TimelineWidget(duration=self.settings.duration,
+                                       fps=max(1, int(self.settings.fps)))
+        self.timeline.seekRequested.connect(self._on_seek)
+        self.timeline.playPauseRequested.connect(self._toggle_play)
+        self.timeline.stepRequested.connect(self._step_frame)
+        self.timeline.jumpRequested.connect(self._jump_to)
+        self.timeline.changed.connect(self._on_timeline_changed)
+        self.timeline.set_playing(False)
+        body.addWidget(self.timeline, 1)
+
+        ctl = QWidget()
+        ch = QHBoxLayout(ctl)
+        ch.setContentsMargins(0, 2, 0, 0)
+        ch.setSpacing(8)
+
+        lbl = QLabel('时长')
+        lbl.setFont(M.display(14, 'SemiBold Condensed'))
+        lbl.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        ch.addWidget(lbl)
+        dur = QLineEdit('%g' % self.settings.duration)
+        dur.setFixedWidth(64)
+        dur.setFont(M.mono(12))
+        dur.setStyleSheet('QLineEdit{background:%s;color:%s;border:none;padding:2px 4px;}'
+                          % (M.PLATE2, M.CYAN))
+        dur.editingFinished.connect(lambda: self._on_duration_entry(dur))
+        ch.addWidget(dur)
+        self._entries['duration'] = dur
+        unit = QLabel('秒')
+        unit.setFont(M.cjk(11))
+        unit.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        ch.addWidget(unit)
+
+        loop = QCheckBox('循环运动')
+        loop.setFont(M.cjk(12))
+        loop.setStyleSheet('QCheckBox{color:%s;spacing:6px;border:0;}' % M.FG)
+        loop.setChecked(bool(self.settings.loop_motion))
+        loop.toggled.connect(self._on_loop_toggled)
+        ch.addWidget(loop)
+        ch.addStretch(1)
+
+        self.btn_crop = Pill(text='裁切模式', color=M.ORANGE, solid=False,
+                             width=96, height=24, font=M.cjk(12))
+        self.btn_crop.clicked.connect(self.toggle_crop_mode)
+        ch.addWidget(self.btn_crop)
+        for text, view in (('全屏 成品', 'final'), ('全屏 星云', 'nebula'),
+                           ('全屏 粒子', 'particle')):
+            b = Pill(text=text, color=M.CYAN, solid=False, width=88, height=24,
+                     font=M.cjk(12))
+            b.clicked.connect(lambda v=view: self.open_fullscreen(v))
+            ch.addWidget(b)
+        body.addWidget(ctl)
+
+    def _on_duration_entry(self, edit: QLineEdit):
+        try:
+            v = float(edit.text())
+        except Exception:
+            return
+        v = max(0.5, min(600.0, v))
+        old = max(0.1, float(self.settings.duration))
+        k = v / old
+        self.settings.duration = v
+        # 时长变化时节点按比例缩放（与 Tk 版 set_duration 一致）
+        if self.settings.speed_keys:
+            self.settings.speed_keys = [(round(t * k, 4), val)
+                                        for t, val in self.settings.speed_keys]
+        if self.settings.bg_speed_keys:
+            self.settings.bg_speed_keys = [(round(t * k, 4), val)
+                                           for t, val in self.settings.bg_speed_keys]
+        self.clock.set_duration(v)
+        self.timeline.set_duration(v)
+        self.timeline.reload_from_settings(self.settings)
+        self._playhead = min(self._playhead, v)
+        edit.setText('%g' % v)
+        self._apply_render_settings()
+        self._request_preview()
+
+    def _on_loop_toggled(self, on: bool):
+        self.settings.loop_motion = bool(on)
+        self._apply_render_settings()
+
+    # ----- 04 导出 -----
+    def _combo(self, values, current=None, width=None):
+        cb = QComboBox()
+        cb.addItems(values)
+        if current is not None and current in values:
+            cb.setCurrentText(current)
+        cb.setFont(M.mono(12))
+        cb.setStyleSheet(
+            'QComboBox{background:%s;color:%s;border:1px solid %s;padding:2px 6px;}'
+            'QComboBox:hover{border-color:%s;}'
+            'QComboBox::drop-down{border:none;width:16px;}'
+            'QComboBox QAbstractItemView{background:%s;color:%s;'
+            'selection-background-color:%s;selection-color:%s;}'
+            % (M.PLATE2, M.FG, M.RULE, M.ACID, M.PLATE2, M.FG, M.ACID, M.VOID))
+        if width:
+            cb.setFixedWidth(width)
+        return cb
+
+    def _build_export_page(self, body: QVBoxLayout):
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        body.addLayout(row)
+
+        # ---- 列 1：裁切 ----
+        c1 = QWidget()
+        c1v = QVBoxLayout(c1)
+        c1v.setContentsMargins(0, 0, 0, 0)
+        c1v.setSpacing(4)
+        self._subhead(c1v, '裁切设置', M.ORANGE)
+        tip = QLabel('点「裁切模式」在成品预览上框选区域')
+        tip.setFont(M.cjk(11))
+        tip.setWordWrap(True)
+        tip.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        c1v.addWidget(tip)
+        r = QHBoxLayout()
+        r.setSpacing(6)
+        l = QLabel('比例')
+        l.setFont(M.display(13, 'SemiBold Condensed'))
+        l.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        r.addWidget(l)
+        self.crop_ratio = self._combo(['FREE', '1:1', '4:3', '3:2', '16:9', '9:16'])
+        r.addWidget(self.crop_ratio)
+        c1v.addLayout(r)
+        btns = QHBoxLayout()
+        btns.setSpacing(4)
+        for text, cb, color in (
+                ('裁切模式', self.toggle_crop_mode, M.ORANGE),
+                ('全选', self._crop_select_all, M.CYAN),
+                ('居中比例', self._crop_center_ratio, M.CYAN),
+                ('应用裁切', self._apply_crop, M.ACID),
+                ('重置', self._reset_crop, M.ORANGE)):
+            b = Pill(text=text, color=color, solid=False, width=68, height=22,
+                     font=M.cjk(11), padx=4)
+            b.clicked.connect(cb)
+            btns.addWidget(b)
+        c1v.addLayout(btns)
+        self.crop_info = QLabel('裁切框未设置（使用整张图）')
+        self.crop_info.setFont(M.mono(11, 'Medium'))
+        self.crop_info.setStyleSheet('color:%s;border:0' % M.ACID)
+        c1v.addWidget(self.crop_info)
+        c1v.addStretch(1)
+        row.addWidget(c1, 1)
+
+        # ---- 列 2：输出格式 ----
+        c2 = QWidget()
+        c2v = QVBoxLayout(c2)
+        c2v.setContentsMargins(0, 0, 0, 0)
+        c2v.setSpacing(4)
+        self._subhead(c2v, '输出格式', M.ACID)
+
+        def add_row(label, widget):
+            rr = QHBoxLayout()
+            rr.setSpacing(8)
+            lab = QLabel(label)
+            lab.setFont(M.cjk(11))
+            lab.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+            lab.setFixedWidth(58)
+            rr.addWidget(lab)
+            rr.addWidget(widget, 1)
+            c2v.addLayout(rr)
+
+        self.cb_aspect = self._combo(['SOURCE', '16:9', '9:16', '1:1'])
+        add_row('画幅', self.cb_aspect)
+        self.cb_framing = self._combo(['COVER', 'CONTAIN', 'STRETCH'])
+        add_row('裁剪方式', self.cb_framing)
+        self.cb_resolution = self._combo(['SOURCE'] + list(self._res_values))
+        add_row('分辨率', self.cb_resolution)
+
+        self._entries['custom_w'] = QLineEdit('1920')
+        self._entries['custom_h'] = QLineEdit('1080')
+        for e in (self._entries['custom_w'], self._entries['custom_h']):
+            e.setFixedWidth(58)
+            e.setFont(M.mono(11))
+            e.setStyleSheet('QLineEdit{background:%s;color:%s;border:none;padding:2px 4px;}'
+                            % (M.PLATE2, M.FG))
+            e.editingFinished.connect(self._update_output_size_label)
+
+        rw = QHBoxLayout()
+        rw.setSpacing(6)
+        l = QLabel('自定义尺寸')
+        l.setFont(M.cjk(11))
+        l.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        l.setFixedWidth(58)
+        rw.addWidget(l)
+        rw.addWidget(self._entries['custom_w'])
+        x = QLabel('×')
+        x.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        rw.addWidget(x)
+        rw.addWidget(self._entries['custom_h'])
+        rw.addWidget(QLabel('px'))
+        rw.addStretch(1)
+        c2v.addLayout(rw)
+
+        self.cb_fps = self._combo(self._fps_values, '%g' % float(self.settings.fps))
+        add_row('帧率', self.cb_fps)
+        self.cb_aspect.currentTextChanged.connect(self._output_changed)
+        self.cb_framing.currentTextChanged.connect(self._output_changed)
+        self.cb_resolution.currentTextChanged.connect(self._output_changed)
+        self.cb_fps.currentTextChanged.connect(self._output_changed)
+        c2v.addStretch(1)
+        row.addWidget(c2, 1)
+
+        # ---- 列 3：编码 ----
+        c3 = QWidget()
+        c3v = QVBoxLayout(c3)
+        c3v.setContentsMargins(0, 0, 0, 0)
+        c3v.setSpacing(4)
+        self._subhead(c3v, '编码与大小', M.ACID)
+        self.cb_encoding = self._combo(list(ENCODING_IDS.keys()))
+        self.cb_encoding.currentTextChanged.connect(self._output_changed)
+        c3v.addWidget(self.cb_encoding)
+        self.encoding_help = QLabel(ENCODING_HELP['compatible'])
+        self.encoding_help.setFont(M.cjk(11))
+        self.encoding_help.setWordWrap(True)
+        self.encoding_help.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        c3v.addWidget(self.encoding_help)
+        self.output_size_label = QLabel('载入图片后显示输出尺寸')
+        self.output_size_label.setFont(M.mono(11, 'Medium'))
+        self.output_size_label.setStyleSheet('color:%s;border:0' % M.CYAN)
+        c3v.addWidget(self.output_size_label)
+        c3v.addStretch(1)
+        row.addWidget(c3, 1)
+
+        # ---- 列 4：动作 ----
+        c4 = QWidget()
+        c4v = QVBoxLayout(c4)
+        c4v.setContentsMargins(0, 0, 0, 0)
+        c4v.setSpacing(6)
+        self._subhead(c4v, '导出动作', M.ACID)
+        self.export_btn = Pill(text='导出 MP4', color=M.ACID, solid=True,
+                               width=128, height=32, font=M.cjk(13, 'Bold'))
+        self.export_btn.clicked.connect(self.export_video)
+        c4v.addWidget(self.export_btn)
+        self.export_status = QLabel('准备就绪')
+        self.export_status.setFont(M.cjk(11))
+        self.export_status.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        c4v.addWidget(self.export_status)
+        c4v.addStretch(1)
+        row.addWidget(c4, 1)
+
+        self._output_changed()
+
+    def _output_changed(self, *args):
+        enc = self.cb_encoding.currentText()
+        self.encoding_help.setText(ENCODING_HELP.get(ENCODING_IDS.get(enc, 'compatible'), ''))
+        try:
+            self.settings.fps = float(self.cb_fps.currentText())
+            self.timeline.fps = max(1, int(self.settings.fps))
+        except Exception:
+            pass
+        self._update_output_size_label()
+
+    def _custom_resolution(self):
+        try:
+            w = int(float(self._entries['custom_w'].text()))
+            h = int(float(self._entries['custom_h'].text()))
+            return (w, h) if w > 1 and h > 1 else None
+        except Exception:
+            return None
+
+    def _output_size(self):
+        from ane.renderer import output_size
+        shape = (self.image_bgr.shape[:2] if self.image_bgr is not None
+                 else (1080, 1920))
+        return output_size(shape, self.cb_resolution.currentText(),
+                           self.cb_aspect.currentText(),
+                           self._custom_resolution())
+
+    def _update_output_size_label(self, *args):
+        if self.image_bgr is None:
+            self.output_size_label.setText('载入图片后显示输出尺寸')
+            return
+        try:
+            w, h = self._output_size()
+            fps = float(self.cb_fps.currentText())
+            dur = float(self.settings.duration)
+            self.output_size_label.setText('%d × %d · %d 帧 · %.2fs'
+                                           % (w, h, int(round(dur * fps)), dur))
+        except Exception as exc:
+            self.output_size_label.setText('—')
+
+    # ----- 05 蒙版 -----
+    def _build_mask_page(self, body: QVBoxLayout):
+        tip = QLabel('在「成品预览」上单击逐点勾出多边形，双击闭合；'
+                     '权重 < 1 抑制该处星点，> 1 增强。绘制不影响背景图。')
+        tip.setFont(M.cjk(11))
+        tip.setWordWrap(True)
+        tip.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        body.addWidget(tip)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.btn_mask = Pill(text='绘制蒙版', color=M.CYAN, solid=False,
+                             width=92, height=24, font=M.cjk(12))
+        self.btn_mask.clicked.connect(self.toggle_mask_mode)
+        row.addWidget(self.btn_mask)
+        for text, cb, color in (
+                ('完成蒙版', self._mask_finish, M.CYAN),
+                ('撤销点', self._mask_undo_point, M.FG),
+                ('撤销面', self._mask_undo_region, M.FG),
+                ('清空全部', self._mask_clear, M.ORANGE)):
+            b = Pill(text=text, color=color, solid=False, width=76, height=24,
+                     font=M.cjk(12))
+            b.clicked.connect(cb)
+            row.addWidget(b)
+        row.addStretch(1)
+        body.addLayout(row)
+
+        wrow = QHBoxLayout()
+        wrow.setSpacing(6)
+        l = QLabel('蒙版权重')
+        l.setFont(M.display(14, 'SemiBold Condensed'))
+        l.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        wrow.addWidget(l)
+        self.mask_weight = QLineEdit('0.3')
+        self.mask_weight.setFixedWidth(56)
+        self.mask_weight.setFont(M.mono(12))
+        self.mask_weight.setStyleSheet(
+            'QLineEdit{background:%s;color:%s;border:none;padding:2px 4px;}' % (M.PLATE2, M.CYAN))
+        wrow.addWidget(self.mask_weight)
+        note = QLabel('(0 = 关闭  ·  1 = 正常  ·  >1 = 增强)')
+        note.setFont(M.cjk(11))
+        note.setStyleSheet('color:%s;border:0' % M.MUTED_TEXT)
+        wrow.addWidget(note)
+        for label, val in (('默认', '0.3'), ('关闭', '0.0'),
+                           ('增强 ×2', '2.0'), ('增强 ×4', '4.0')):
+            b = Pill(text=label, color=M.CYAN, solid=False, width=64, height=22,
+                     font=M.cjk(11), padx=4)
+            b.clicked.connect(lambda v=val: self.mask_weight.setText(v))
+            wrow.addWidget(b)
+        wrow.addStretch(1)
+        body.addLayout(wrow)
+
+        self.mask_info = QLabel('蒙版：未设置（使用整张图）')
+        self.mask_info.setFont(M.mono(12, 'Medium'))
+        self.mask_info.setStyleSheet('color:%s;border:0' % M.ACID)
+        body.addWidget(self.mask_info)
+        body.addStretch(1)
+
+    def _selected_weight(self) -> float:
+        try:
+            return max(0.0, min(8.0, float(self.mask_weight.text())))
+        except Exception:
+            return 1.0
+
+    def toggle_mask_mode(self):
+        if self.image_bgr is None:
+            QMessageBox.information(self, '蒙版', '请先载入星云背景图。')
+            return
+        self._mask_mode = not self._mask_mode
+        if self._mask_mode:
+            if self._crop_mode:
+                self.toggle_crop_mode()
+            self._mask_points = []
+            self._refresh_mask_overlay()
+            self.btn_mask.set_active(True)
+            self._set_status('●  蒙版模式：在成品预览上单击加点，双击闭合', M.ORANGE)
+        else:
+            self._mask_points = []
+            self.btn_mask.set_active(False)
+            self._set_status('●  就绪', M.ACID)
+            self.well_final.view.set_overlay(None)
+
+    def _mask_finish(self):
+        if self._mask_mode and len(self._mask_points) >= 3:
+            self.mask.add_region(list(self._mask_points), self._selected_weight())
+            self._mask_points = []
+            self._update_mask_info()
+            self._refresh_mask_overlay()
+            self._rebuild_renderer()
+            self._request_preview()
+
+    def _mask_undo_point(self):
+        if self._mask_points:
+            self._mask_points.pop()
+            self._refresh_mask_overlay()
+
+    def _mask_undo_region(self):
+        self.mask.remove_last()
+        self._update_mask_info()
+        self._refresh_mask_overlay()
+        if self.image_bgr is not None:
+            self._rebuild_renderer()
+            self._request_preview()
+
+    def _mask_clear(self):
+        self.mask.clear()
+        self._mask_points = []
+        self._update_mask_info()
+        self._refresh_mask_overlay()
+        if self.image_bgr is not None:
+            self._rebuild_renderer()
+            self._request_preview()
+
+    def _update_mask_info(self):
+        n = len(self.mask.regions)
+        if n == 0:
+            self.mask_info.setText('蒙版：未设置（使用整张图）')
+        else:
+            wsum = '/'.join('%g' % r.weight for r in self.mask.regions[:4])
+            self.mask_info.setText('蒙版：%d 个区域 · 权重 %s' % (n, wsum))
+
+    def _refresh_mask_overlay(self):
+        if not self._mask_mode:
+            return
+        self.well_final.view.set_overlay(self._draw_mask_overlay)
+
+    def _draw_mask_overlay(self, p: QPainter, rect: QRectF):
+        pts = self._mask_points
+        if not pts:
+            return
+        ih, iw = self.image_bgr.shape[:2]
+        sx, sy = rect.width() / iw, rect.height() / ih
+        poly = []
+        for px_, py_ in pts:
+            poly.append(QPointF(rect.left() + px_ * sx, rect.top() + py_ * sy))
+        pen = QPen(QColor(M.CYAN), 2)
+        p.setPen(pen)
+        for i in range(len(poly)):
+            p.drawLine(poly[i], poly[(i + 1) % len(poly)])
+        p.setBrush(QColor(M.CYAN))
+        for pt in poly:
+            p.drawEllipse(pt, 3, 3)
+
+    def _on_mask_press(self, pos, button):
+        if not self._mask_mode or self.image_bgr is None:
+            return False
+        if button == Qt.MouseButton.RightButton:
+            self._mask_undo_point()
+            return True
+        if button != Qt.MouseButton.LeftButton:
+            return False
+        u, v = pos
+        ih, iw = self.image_bgr.shape[:2]
+        self._mask_points.append((u * iw, v * ih))
+        self._refresh_mask_overlay()
+        return True
+
+    # ---------- 成品预览鼠标事件：裁切 / 蒙版 ----------
+    def _final_view_press(self, e):
+        pos = e.position()
+        view = self.well_final.view
+        uv = view.map_pos(pos)
+        if self._mask_mode and uv is not None:
+            self._on_mask_press(uv, e.button())
+            return
+        if self._crop_mode and self.image_bgr is not None:
+            if e.button() == Qt.MouseButton.LeftButton and uv is not None:
+                ih, iw = self.image_bgr.shape[:2]
+                x, y = uv[0] * iw, uv[1] * ih
+                self._crop_drag = (x, y)
+                self.crop_rect = [x, y, x, y]
+                self._refresh_crop_overlay()
+            return
+        if e.button() == Qt.MouseButton.LeftButton and not view.has_frame:
+            self.load_background()
+
+    def _final_view_move(self, e):
+        if self._crop_mode and self._crop_drag is not None and self.image_bgr is not None:
+            uv = self.well_final.view.map_pos(e.position())
+            if uv is None:
+                return
+            ih, iw = self.image_bgr.shape[:2]
+            x, y = uv[0] * iw, uv[1] * ih
+            x0, y0 = self._crop_drag
+            r = self.crop_ratio.currentText()
+            if r != 'FREE':
+                try:
+                    a, b = r.split(':')
+                    ratio = float(a) / float(b)
+                    w = abs(x - x0)
+                    h = w / ratio
+                    if abs(y - y0) > abs(x - x0) / max(ratio, 1e-6):
+                        h = abs(y - y0)
+                        w = h * ratio
+                    x = x0 + math.copysign(w, x - x0 if x != x0 else 1)
+                    y = y0 + math.copysign(h, y - y0 if y != y0 else 1)
+                except Exception:
+                    pass
+            self.crop_rect = [min(x0, x), min(y0, y), max(x0, x), max(y0, y)]
+            self._refresh_crop_overlay()
+
+    def _final_view_release(self, e):
+        if self._crop_mode and self._crop_drag is not None:
+            self._crop_drag = None
+            self._update_crop_info()
+            self._refresh_crop_overlay()
+
+    def _final_view_double(self, e):
+        pos = e.position()
+        uv = self.well_final.view.map_pos(pos)
+        if self._mask_mode and uv is not None:
+            ih, iw = self.image_bgr.shape[:2]
+            self._mask_points.append((uv[0] * iw, uv[1] * ih))
+            self._mask_finish()
+            return
+        if self._crop_mode and uv is not None and self.image_bgr is not None:
+            self._crop_select_all()
+            return
+
+    def _crop_ratio_value(self):
+        r = self.crop_ratio.currentText()
+        if r == 'FREE':
+            return None
+        try:
+            a, b = r.split(':')
+            return float(a) / float(b)
+        except Exception:
+            return None
+
+    def toggle_crop_mode(self):
+        if self.image_bgr is None:
+            QMessageBox.information(self, '裁切', '请先载入星云背景图。')
+            return
+        self._crop_mode = not self._crop_mode
+        if self._crop_mode:
+            if self._mask_mode:
+                self.toggle_mask_mode()
+            self.btn_crop.set_active(True)
+            if self.crop_rect is None:
+                ih, iw = self.image_bgr.shape[:2]
+                w, h = iw * 0.7, ih * 0.7
+                x0, y0 = (iw - w) / 2, (ih - h) / 2
+                self.crop_rect = [x0, y0, x0 + w, y0 + h]
+            self._set_status('●  裁切模式：在成品预览上拖动框选，完成后点「应用裁切」', M.ORANGE)
+            self._refresh_crop_overlay()
+        else:
+            self.btn_crop.set_active(False)
+            self.well_final.view.set_overlay(None)
+            self._set_status('●  就绪', M.ACID)
+        self._update_crop_info()
+
+    def _crop_select_all(self):
+        if self.image_bgr is None:
+            return
+        ih, iw = self.image_bgr.shape[:2]
+        self.crop_rect = [0.0, 0.0, float(iw), float(ih)]
+        self._update_crop_info()
+        if self._crop_mode:
+            self._refresh_crop_overlay()
+
+    def _crop_center_ratio(self):
+        if self.image_bgr is None:
+            return
+        ih, iw = self.image_bgr.shape[:2]
+        ratio = self._crop_ratio_value()
+        if ratio is None:
+            self._crop_select_all()
+            return
+        w, h = iw, iw / ratio
+        if h > ih:
+            h, w = ih, ih * ratio
+        x0, y0 = (iw - w) / 2, (ih - h) / 2
+        self.crop_rect = [x0, y0, x0 + w, y0 + h]
+        self._update_crop_info()
+        if self._crop_mode:
+            self._refresh_crop_overlay()
+
+    def _update_crop_info(self):
+        if getattr(self, 'crop_info', None) is None:
+            return
+        if self.image_bgr is None:
+            self.crop_info.setText('裁切框未设置（使用整张图）')
+            return
+        ih, iw = self.image_bgr.shape[:2]
+        if self.crop_rect is None:
+            self.crop_info.setText('裁切框未设置（使用整张图）')
+        else:
+            x0, y0, x1, y1 = self.crop_rect
+            self.crop_info.setText('裁切框：%d × %d @ (%d, %d)'
+                                   % (int(x1 - x0), int(y1 - y0), int(x0), int(y0)))
+
+    def _refresh_crop_overlay(self):
+        if not self._crop_mode:
+            return
+        self.well_final.view.set_overlay(self._draw_crop_overlay)
+
+    def _draw_crop_overlay(self, p: QPainter, rect: QRectF):
+        if self.image_bgr is None:
+            return
+        ih, iw = self.image_bgr.shape[:2]
+        sx, sy = rect.width() / iw, rect.height() / ih
+        x0, y0, x1, y1 = self.crop_rect
+        rx0, ry0 = rect.left() + x0 * sx, rect.top() + y0 * sy
+        rx1, ry1 = rect.left() + x1 * sx, rect.top() + y1 * sy
+        # 暗化外部
+        p.setBrush(QColor(0, 0, 0, 140))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRect(QRectF(rect.left(), rect.top(), rect.width(), ry0 - rect.top()))
+        p.drawRect(QRectF(rect.left(), ry1, rect.width(), rect.bottom() - ry1))
+        p.drawRect(QRectF(rect.left(), ry0, rx0 - rect.left(), ry1 - ry0))
+        p.drawRect(QRectF(rx1, ry0, rect.right() - rx1, ry1 - ry0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(M.ACID), 2))
+        p.drawRect(QRectF(rx0, ry0, rx1 - rx0, ry1 - ry0))
+
+    def _apply_crop(self):
+        if self.image_bgr is None:
+            return
+        ih, iw = self.image_bgr.shape[:2]
+        if self.crop_rect is None:
+            self.render_bgr = self.image_bgr
+        else:
+            x0, y0, x1, y1 = self.crop_rect
+            x0, y0 = max(0, int(round(x0))), max(0, int(round(y0)))
+            x1, y1 = min(iw, int(round(x1))), min(ih, int(round(y1)))
+            if x1 - x0 < 16 or y1 - y0 < 16:
+                QMessageBox.warning(self, '裁切无效', '裁切区域太小，请重新框选。')
+                return
+            self.render_bgr = self.image_bgr[y0:y1, x0:x1].copy()
+            if self.star_bgr is not None:
+                sh, sw = self.star_bgr.shape[:2]
+                self.star_bgr = self.star_bgr[max(0, min(y0, sh - 1)):min(y1, sh),
+                                              max(0, min(x0, sw - 1)):min(x1, sw)].copy()
+        if self._crop_mode:
+            self.toggle_crop_mode()
+        self._update_crop_info()
+        self._update_output_size_label()
+        self._rebuild_renderer()
+        self._request_preview()
+
+    def _reset_crop(self):
+        self.crop_rect = None
+        self.render_bgr = self.image_bgr
+        self._update_crop_info()
+        self._update_output_size_label()
+        if self.image_bgr is not None:
+            self._rebuild_renderer()
+            self._request_preview()
+        if self._crop_mode:
+            self._refresh_crop_overlay()
+
+    # ---------- 全屏预览 ----------
+    def open_fullscreen(self, which='final'):
+        if self.renderer is None:
+            return
+        win = FullscreenWindow(self, which)
+        win.set_frame(self._last_frames.get(which))
+        win.show()
+        self._fullscreen[which] = win
+
+    # ---------- 预设 ----------
+    def save_preset(self, path: str | None = None):
+        if self.image_bgr is None:
             QMessageBox.information(self, '保存预设', '请先载入背景图。')
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, '保存预设', 'look.ane.json', '预设 (*.ane.json);;JSON (*.json)')
+        if path is None:
+            path, _ = QFileDialog.getSaveFileName(
+                self, '保存预设', 'look.ane.json', '预设 (*.ane.json);;JSON (*.json)')
         if not path:
             return
         try:
-            import json
-            # 把曲线节点也写进去
-            if hasattr(self, 'timeline'):
-                self.settings.speed_keys = self.timeline.keys('star')
-                self.settings.bg_speed_keys = self.timeline.keys('bg')
             payload = {
                 'format_version': 2,
                 'render': self.settings.to_dict(),
+                'mask': self.mask.to_dict(),
                 'output': {
-                    'aspect': 'SOURCE',
-                    'framing': 'COVER',
-                    'resolution': '1080p',
-                    'fps': str(int(self.settings.fps)),
+                    'aspect': self.cb_aspect.currentText(),
+                    'framing': self.cb_framing.currentText(),
+                    'resolution': self.cb_resolution.currentText(),
+                    'fps': self.cb_fps.currentText(),
+                    'encoding': ENCODING_IDS.get(self.cb_encoding.currentText(), 'compatible'),
+                    'custom_w': self._entries['custom_w'].text(),
+                    'custom_h': self._entries['custom_h'].text(),
                 },
             }
-            with open(path, 'w', encoding='utf-8') as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            self.header.set_sub('已保存 %s' % os.path.basename(path), M.ACID)
+            Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                                  encoding='utf-8')
+            self._set_sub('已保存 %s' % os.path.basename(path), M.ACID)
         except Exception as exc:
             QMessageBox.critical(self, '保存失败', '%s: %s' % (type(exc).__name__, exc))
 
-    def export_video(self):
-        """导出 mp4。"""
-        from PyQt6.QtWidgets import QFileDialog
-        if self.renderer is None:
-            QMessageBox.information(self, '导出', '请先载入背景图。')
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, '导出视频', 'output.mp4', '视频 (*.mp4)')
+    def load_preset(self, path: str | None = None):
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(
+                self, '载入预设', '', '预设 (*.ane.json *.json)')
         if not path:
             return
         try:
-            from ane.renderer import export_video
-            from PyQt6.QtWidgets import QProgressDialog
+            from ane.renderer import (RenderSettings, StarMask, norm_aspect,
+                                      norm_framing, norm_resolution)
+            data = json.loads(Path(path).read_text(encoding='utf-8'))
+            render_data = data.get('render', data)
+            output_data = data.get('output', {})
+            loaded = RenderSettings.from_dict(render_data)
+            self.settings = loaded
+            self.mask = StarMask.from_dict(data.get('mask'))
+            self._update_mask_info()
+            if self._mask_mode:
+                self.toggle_mask_mode()
+
+            if output_data.get('fps'):
+                self.cb_fps.setCurrentText(str(output_data.get('fps')))
+            self.cb_aspect.setCurrentText(norm_aspect(
+                output_data.get('aspect', 'SOURCE')))
+            self.cb_resolution.setCurrentText(norm_resolution(
+                output_data.get('resolution', 'SOURCE')))
+            if output_data.get('custom_w'):
+                self._entries['custom_w'].setText(str(output_data.get('custom_w')))
+            if output_data.get('custom_h'):
+                self._entries['custom_h'].setText(str(output_data.get('custom_h')))
+            default_framing = {'cover': 'COVER', 'contain': 'CONTAIN',
+                               'stretch': 'STRETCH'}.get(loaded.framing, 'COVER')
+            self.cb_framing.setCurrentText(norm_framing(
+                output_data.get('framing', default_framing)))
+            enc = output_data.get('encoding', 'compatible')
+            for label, key in ENCODING_IDS.items():
+                if key == enc:
+                    self.cb_encoding.setCurrentText(label)
+                    break
+
             if hasattr(self, 'timeline'):
-                self.settings.speed_keys = self.timeline.keys('star')
-                self.settings.bg_speed_keys = self.timeline.keys('bg')
+                self.timeline.set_duration(self.settings.duration)
+                self.timeline.fps = max(1, int(self.settings.fps))
+                self.timeline.reload_from_settings(self.settings)
+            self._push_settings_to_widgets()
+            self.clock.set_duration(self.settings.duration)
+            self._assign_combo_settings()
+            self._update_output_size_label()
+            if self.image_bgr is not None:
+                self._rebuild_renderer()
+                self._request_preview()
+            self._set_sub('已载入预设 %s' % os.path.basename(path), M.ACID)
+        except Exception as exc:
+            QMessageBox.critical(self, '预设载入失败', '%s: %s' % (type(exc).__name__, exc))
+
+    def _assign_combo_settings(self):
+        """把下拉框的当前值同步回 settings（供重建渲染器用）。"""
+        fmap = {'SOURCE': 'cover', 'COVER': 'cover', 'CONTAIN': 'contain',
+                'STRETCH': 'stretch'}
+        self.settings.framing = fmap.get(self.cb_framing.currentText(), 'cover')
+        try:
+            self.settings.fps = float(self.cb_fps.currentText())
+        except Exception:
+            pass
+
+    # ---------- 导出 ----------
+    def export_video(self, path: str | None = None):
+        if self.renderer is None:
+            QMessageBox.information(self, '导出', '请先载入背景图。')
+            return
+        if path is None:
+            path, _ = QFileDialog.getSaveFileName(
+                self, '导出视频', 'output.mp4', '视频 (*.mp4)')
+        if not path:
+            return
+        try:
+            from ane.renderer import export_video, output_size
+            self._assign_combo_settings()
+            self.renderer.settings = self.settings
+            size = self._output_size()
+            enc = ENCODING_IDS.get(self.cb_encoding.currentText(), 'compatible')
+            fps = max(1, int(round(float(self.cb_fps.currentText()))))
 
             dlg = QProgressDialog('正在导出…', '取消', 0, 100, self)
             dlg.setWindowModality(Qt.WindowModality.WindowModal)
@@ -640,17 +1647,18 @@ class MainWindow(QMainWindow):
                 if dlg.wasCanceled():
                     cancelled['v'] = True
 
-            from ane.renderer import output_size
-            size = output_size(self.image_bgr.shape[:2], '1080p', 'SOURCE', 'COVER')
             self.progress.set_progress(0.01)
-            export_video(self.renderer, path, size,
-                         max(1, int(self.settings.fps)),
+            export_video(self.renderer, path, size, fps,
                          cancelled=lambda: cancelled['v'],
                          progress=on_progress,
-                         encoding='rgb_lossless')
-            self.progress.set_progress(1.0)
+                         encoding=enc)
+            self.progress.set_progress(1.0 if not cancelled['v'] else 0.0)
             dlg.close()
-            QMessageBox.information(self, '导出完成', path)
+            self.export_status.setText('已导出 %s' % os.path.basename(path))
+            if not cancelled['v']:
+                QMessageBox.information(self, '导出完成', path)
+            else:
+                self.export_status.setText('已取消')
         except Exception as exc:
             QMessageBox.critical(self, '导出失败', '%s: %s' % (type(exc).__name__, exc))
 
@@ -661,17 +1669,45 @@ class MainWindow(QMainWindow):
         super().closeEvent(e)
 
 
+class FullscreenWindow(QWidget):
+    """全屏预览窗口：黑底居中显示所选层的实时帧。Esc 或双击关闭。"""
+
+    def __init__(self, main, which='final'):
+        super().__init__(None, Qt.WindowType.Window)
+        self.main = main
+        self._which = which
+        self.setWindowTitle('全屏预览 · %s' % which)
+        self.setStyleSheet('background:#000000')
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.resize(max(640, main.width()), max(400, main.height()))
+        self._view = FrameView()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self._view)
+        self._view.set_overlay(self._hint)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close)
+
+    def _hint(self, p, rect):
+        p.setFont(M.cjk(12))
+        p.setPen(QColor(M.MUTED_TEXT))
+        p.drawText(QRectF(12, 8, 400, 20), Qt.AlignmentFlag.AlignLeft,
+                   '全屏预览 · 按 Esc 退出')
+
+    def set_frame(self, bgr):
+        if bgr is not None:
+            self._view.set_frame(bgr)
+
+    def closeEvent(self, e):
+        self.main._fullscreen.pop(self._which, None)
+        super().closeEvent(e)
+
+
 if __name__ == '__main__':
     app = QApplication(sys.argv)
     w = MainWindow()
     w.show()
-    if '--shot' in sys.argv:
-        out = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_main.png')
-
-        def grab():
-            w.grab().save(out)
-            print('saved', out)
-            app.quit()
-
-        QTimer.singleShot(1200, grab)
+    for arg in sys.argv[1:]:
+        if os.path.isfile(arg):
+            QTimer.singleShot(200, lambda p=arg: w.load_background(p))
+            break
     sys.exit(app.exec())
