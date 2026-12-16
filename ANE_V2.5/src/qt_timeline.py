@@ -538,7 +538,7 @@ class TimelineWidget(QWidget):
 
     def set_playing(self, playing: bool):
         self._playing = bool(playing)
-        self.play_btn.set_text('▮▮' if playing else '▶')
+        self.play_btn.set_text('■' if playing else '▶')
 
     def reload_from_settings(self, s):
         """从 RenderSettings 重新载入曲线与把手。"""

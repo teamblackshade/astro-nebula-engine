@@ -24,7 +24,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QColor, QImage, QKeySequence, QPainter, QPen, QPixmap,
                          QShortcut)
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog,
@@ -289,6 +289,25 @@ class MainWindow(QMainWindow):
                              font=M.cjk(11), padx=6)
         self.btn_star.clicked.connect(self.load_star_image)
         th.addWidget(self.btn_star)
+        th.addStretch(0)
+
+        # ---- 常驻播放控制（每个标签页都能点，不藏在 03 时间页里）----
+        self.btn_prev = Pill(text='◀◀', color=M.CYAN, solid=False, width=34,
+                             height=22, font=M.mono(11), padx=2)
+        self.btn_prev.clicked.connect(lambda: self._step_frame(-1))
+        th.addWidget(self.btn_prev)
+        self.btn_play = Pill(text='▶ 播放', color=M.ACID, solid=True, width=84,
+                             height=22, font=M.cjk(12, 'Bold'))
+        self.btn_play.clicked.connect(self._toggle_play)
+        th.addWidget(self.btn_play)
+        self.btn_next = Pill(text='▶▶', color=M.CYAN, solid=False, width=34,
+                             height=22, font=M.mono(11), padx=2)
+        self.btn_next.clicked.connect(lambda: self._step_frame(1))
+        th.addWidget(self.btn_next)
+        self.global_timecode = QLabel('00:00:00:00')
+        self.global_timecode.setFont(M.mono(12, 'Medium'))
+        self.global_timecode.setStyleSheet('color:%s;border:0' % M.ACID)
+        th.addWidget(self.global_timecode)
         th.addStretch(1)
         self.fps_label = QLabel('PREVIEW  -- FPS')
         self.fps_label.setFont(M.mono(12, 'Medium'))
@@ -340,10 +359,10 @@ class MainWindow(QMainWindow):
         self.well_final.view.mouseReleaseEvent = self._final_view_release
         self.well_final.view.mouseDoubleClickEvent = self._final_view_double
 
-        # 快捷键
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._on_space)
-        QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self._step_frame(-1))
-        QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self._step_frame(1))
+        # 快捷键：全局事件过滤（空格在输入框聚焦时也要能触发播放）
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
         self.bridge.start()
         self._preview_timer = QTimer(self)
@@ -578,10 +597,49 @@ class MainWindow(QMainWindow):
         self._set_sub(msg[:80], M.ORANGE)
 
     # ---------- 播放 ----------
+    def _tc(self, t: float) -> str:
+        if hasattr(self, 'timeline'):
+            return self.timeline._tc(t)
+        t = max(0.0, t)
+        fps = max(1, int(round(float(self.settings.fps or 30))))
+        return '00:00:%02d:%02d' % (int(t % 60), min(fps - 1, int(round((t - int(t)) * fps))))
+
+    def _update_transport_ui(self):
+        """常驻播放按钮与时间码。"""
+        if hasattr(self, 'btn_play'):
+            self.btn_play.set_text('■ 暂停' if self._playing else '▶ 播放')
+        if hasattr(self, 'global_timecode'):
+            self.global_timecode.setText(self._tc(self._playhead))
+
+    def eventFilter(self, obj, event):
+        """全局快捷键：空格播放/暂停；左右逐帧（输入框编辑时让位给光标）。"""
+        if event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            mods = event.modifiers()
+            if mods == Qt.KeyboardModifier.NoModifier:
+                if (QApplication.activeModalWidget() is not None
+                        or QApplication.activePopupWidget() is not None):
+                    return super().eventFilter(obj, event)
+                focus = QApplication.focusWidget()
+                if focus is not None:
+                    win = focus.window()
+                    if win is not self and not isinstance(win, FullscreenWindow):
+                        return super().eventFilter(obj, event)
+                editing = (isinstance(focus, (QLineEdit, QComboBox))
+                           or (focus is not None and focus.inherits('QLineEdit')))
+                if key == Qt.Key.Key_Space:
+                    self._toggle_play()
+                    return True
+                if key in (Qt.Key.Key_Left, Qt.Key.Key_Right) and not editing:
+                    self._step_frame(-1 if key == Qt.Key.Key_Left else 1)
+                    return True
+        return super().eventFilter(obj, event)
+
     def _on_clock_tick(self, t: float):
         self._playhead = t
         if hasattr(self, 'timeline'):
             self.timeline.set_position(t)
+        self._update_transport_ui()
         self._request_preview()
 
     def _toggle_play(self):
@@ -595,6 +653,7 @@ class MainWindow(QMainWindow):
             self.clock.pause()
         if hasattr(self, 'timeline'):
             self.timeline.set_playing(self._playing)
+        self._update_transport_ui()
 
     def _stop_play(self):
         if self._playing:
@@ -602,6 +661,7 @@ class MainWindow(QMainWindow):
             self.clock.pause()
             if hasattr(self, 'timeline'):
                 self.timeline.set_playing(False)
+            self._update_transport_ui()
 
     def _on_space(self):
         self._toggle_play()
@@ -614,6 +674,7 @@ class MainWindow(QMainWindow):
             self.timeline.position = self._playhead
             self.timeline.timecode.setText(self.timeline._tc(self._playhead))
             self.timeline.canvas.update()
+        self._update_transport_ui()
         self._request_preview()
 
     def _step_frame(self, delta: int):
@@ -625,12 +686,14 @@ class MainWindow(QMainWindow):
                                      self._playhead + delta / fps))
         if hasattr(self, 'timeline'):
             self.timeline.set_position(self._playhead)
+        self._update_transport_ui()
         self._request_preview()
 
     def _jump_to(self, t: float):
         self._playhead = max(0.0, min(self.settings.duration, float(t)))
         if hasattr(self, 'timeline'):
             self.timeline.set_position(self._playhead)
+        self._update_transport_ui()
         self._request_preview()
 
     # ---------- 时间线回调 ----------
@@ -967,6 +1030,7 @@ class MainWindow(QMainWindow):
         self._playhead = min(self._playhead, v)
         edit.setText('%g' % v)
         self._apply_render_settings()
+        self._update_transport_ui()
         self._request_preview()
 
     def _on_loop_toggled(self, on: bool):
