@@ -89,6 +89,14 @@ def load_fits_to_bgr(path: str) -> np.ndarray:
     except Exception as exc:
         raise RuntimeError(f'无法读取 FITS 文件：{exc}')
     data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+    if data.ndim == 3 and data.shape[0] in (3, 4):
+        # RGB(A) 立方：按三平面处理成彩色
+        cube = data[:3]
+        vmin, vmax = np.percentile(cube, (1, 99))
+        span = max(vmax - vmin, 1e-9)
+        norm = np.clip((cube - vmin) / span, 0.0, 1.0)
+        rgb = (norm.transpose(1, 2, 0) * 255.0).astype(np.uint8)
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     if data.ndim == 3:
         data = data[0]
     vmin, vmax = np.percentile(data, (1, 99))

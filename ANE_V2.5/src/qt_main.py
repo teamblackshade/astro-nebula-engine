@@ -389,10 +389,11 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _decode_image(path):
         ext = os.path.splitext(path)[1].lower()
+        if ext in ('.fits', '.fit', '.fts'):
+            # FITS 的读取错误（坏文件 / 不支持的压缩）向上抛，调用方展示具体原因
+            from ane.io_fits import load_fits_to_bgr
+            return load_fits_to_bgr(path)
         try:
-            if ext in ('.fits', '.fit', '.fts'):
-                from ane.io_fits import load_fits_to_bgr
-                return load_fits_to_bgr(path)
             data = np.fromfile(path, dtype=np.uint8)
             return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
         except Exception:
@@ -419,10 +420,14 @@ class MainWindow(QMainWindow):
         if path is None:
             path, _ = QFileDialog.getOpenFileName(
                 self, '载入星云背景图', '',
-                '图片 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.fits);;所有文件 (*)')
+                '图片 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.fits *.fit *.fts);;所有文件 (*)')
         if not path:
             return
-        img = self._decode_image(path)
+        try:
+            img = self._decode_image(path)
+        except Exception as exc:
+            QMessageBox.warning(self, '载入失败', str(exc))
+            return
         if img is None:
             QMessageBox.warning(self, '载入失败', '无法解码：%s' % path)
             return
@@ -487,10 +492,14 @@ class MainWindow(QMainWindow):
                 return
             path, _ = QFileDialog.getOpenFileName(
                 self, '选择星点图', '',
-                '图片 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.fits);;所有文件 (*)')
+                '图片 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.fits *.fit *.fts);;所有文件 (*)')
         if not path:
             return
-        img = self._decode_image(path)
+        try:
+            img = self._decode_image(path)
+        except Exception as exc:
+            QMessageBox.warning(self, '载入失败', str(exc))
+            return
         if img is None:
             QMessageBox.warning(self, '载入失败', '无法解码：%s' % path)
             return
