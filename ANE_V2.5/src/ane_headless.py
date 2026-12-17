@@ -67,6 +67,13 @@ def read_image(path):
     if not p.is_file():
         raise JobError('图片不存在：%s（如果路径含中文，请确认命令行传参没有截断）'
                        % _safe_text(path))
+    ext = p.suffix.lower()
+    if ext in ('.fits', '.fit', '.fts'):
+        try:
+            from ane.io_fits import load_fits_to_bgr
+            return load_fits_to_bgr(str(p))
+        except Exception as exc:
+            raise JobError('无法读取 FITS：%s' % _safe_text(exc))
     data = np.fromfile(str(p), dtype=np.uint8)
     img = cv2.imdecode(data, cv2.IMREAD_COLOR)
     if img is None:
