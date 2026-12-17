@@ -1,7 +1,5 @@
 # AstroNebulaEngine
 
-> Space is big. Really big. Your nebula is also big. AstroNebulaEngine moves both. Mostly harmless.
-
 星图粒子引擎：把一张天文照片拆成星云背景层和星点层。两层独立运动，再合成输出视频。
 
 ## 核心规则：两层完全分离
