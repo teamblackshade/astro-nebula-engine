@@ -1,7 +1,7 @@
 """预览井 —— PyQt6 版。
 
 **关键结论（实测）**：不需要 OpenGL。
-Tk 版必须用 WGL 是因为 Tk 的 PhotoImage 走软件贴图；Qt 的 QPainter 本身硬件加速：
+预览直接由 Qt 的 QPainter 绘制，QPainter 本身硬件加速：
     746x476 0.33ms / 1280x720 0.81ms / 1920x1080 1.73ms / 3840x2160 8.31ms
 """
 from __future__ import annotations

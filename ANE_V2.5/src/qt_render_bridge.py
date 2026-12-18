@@ -1,15 +1,15 @@
-"""渲染桥 —— 把 Tk 版的渲染线程模型搬到 Qt。
+"""渲染桥 —— Qt 界面的后台渲染线程与播放时钟。
 
-Tk 版的线程模型（main.py）：
-- 一个常驻后台渲染线程
-- UI 线程只发请求 + 贴图，所有 NumPy/OpenCV 计算在后台
-- 结果通过队列回到 UI 线程
+渲染线程模型（RenderBridge）：
+- 一个常驻后台渲染线程（daemon）
+- UI 线程只发渲染请求 + 贴图，所有 NumPy/OpenCV 计算在后台
+- 结果通过 Qt 信号 frameReady / errorOccurred 回到 UI 线程
+- 请求用 threading.Event 唤醒工作线程，播放头由 QTimer 驱动 PlaybackClock
 
-Qt 版沿用同一模型，但用 QThread + 信号替代 Tk 的 after 轮询队列。
-关键约束（Tk 版踩过的坑）：
-- 渲染线程不能碰 UI 对象
+关键约束：
+- 渲染线程不能碰 UI 对象，结果只通过信号回传
 - 同一时刻只能有一个待处理请求（后来的覆盖先来的）
-- 停止标志必须用 nonlocal / 实例属性，不能是局部变量
+- 停止标志必须是实例属性（self._stop、self._wakeup），不能是局部变量
 """
 from __future__ import annotations
 
@@ -113,7 +113,7 @@ class RenderBridge(QObject):
 class PlaybackClock(QObject):
     """播放时钟：按真实经过时间推进播放头。
 
-    与 Tk 版一致：播放时按真实时间走，不按帧数。
+    播放时按真实时间走，不按帧数计数；到达 duration 后从头循环。
     """
 
     tick = pyqtSignal(float)   # 当前时间

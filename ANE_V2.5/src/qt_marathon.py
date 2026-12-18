@@ -1,16 +1,16 @@
 """MARATHON 视觉系统 —— PyQt6 版。
 
-与 Tk 版（lcars.py）保持完全相同的视觉语言：
+整套模块遵循统一的视觉语言：
 - 虚空黑底 + 酸黄绿主导
 - 45° 切角面板（chamfer），不是圆角
 - 1px 细规则线
 - 实心色条 + 宽字距大写 + 右端大号编号
 - 等宽读数
 
-**唯一的实质改进**：字体用真实字重实例，不是合成粗体。
-Tk 8.6 拿不到 Bahnschrift 的 `SemiBold Condensed` 实例，只能用
-`weight='bold'` 让系统合成描边 —— 那是标题看起来发脏的根因。
-Qt 的 `setStyleName('SemiBold Condensed')` 能精确选中真实实例。
+**核心要点**：字体用真实字重实例，不是合成粗体。
+靠系统合成描边加粗会让标题看起来发脏；Qt 的
+`setStyleName('SemiBold Condensed')` 能精确选中 Bahnschrift
+自带的 `SemiBold Condensed` 实例，`display()` 即按此实现。
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from PyQt6.QtGui import (QColor, QFont, QFontDatabase, QFontMetricsF, QPainter,
                          QPainterPath, QPen, QPolygonF)
 from PyQt6.QtWidgets import QSizePolicy, QWidget
 
-# ================= 调色板（与 lcars.py 完全一致）=================
+# ================= 调色板（MARATHON 视觉系统）=================
 VOID = '#080A0E'        # 虚空黑
 PLATE = '#0B0D11'       # 面板深板
 PLATE2 = '#11151A'
@@ -81,8 +81,7 @@ def ui_font(text: str, size_px: int = 13, bold: bool = True,
             mono_face: bool = False) -> QFont:
     """按文本内容挑字体：中文用雅黑，拉丁用工业窄体 / 等宽。
 
-    与 Tk 版 ui_font 的语义一致，但字号单位是**像素**而非 point，
-    避免 DPI 二次缩放。
+    字号单位是**像素**而非 point，避免 DPI 二次缩放。
     """
     if has_cjk(text):
         return cjk(size_px, 'Bold' if bold else 'Regular')
@@ -96,7 +95,7 @@ def qc(hex_color: str) -> QColor:
 
 
 def blend(c1: str, c2: str, t: float) -> str:
-    """两色线性混合（Tk 无 alpha 时的替身；Qt 有真 alpha，这里保留兼容）。"""
+    """两色线性混合，返回不透明十六进制色值（需要透明度时用 with_alpha）。"""
     t = max(0.0, min(1.0, t))
     a = tuple(int(c1[i:i + 2], 16) for i in (1, 3, 5))
     b = tuple(int(c2[i:i + 2], 16) for i in (1, 3, 5))
@@ -104,7 +103,7 @@ def blend(c1: str, c2: str, t: float) -> str:
 
 
 def with_alpha(hex_color: str, alpha: float) -> QColor:
-    """真 alpha（Qt 能直接支持，Tk 不能）。"""
+    """给十六进制色值加上真 alpha，返回半透明的 QColor。"""
     c = QColor(hex_color)
     c.setAlphaF(max(0.0, min(1.0, alpha)))
     return c
@@ -116,7 +115,7 @@ def chamfer_polygon(w: float, h: float, cut: float,
                     corners=(True, True, True, True)) -> QPolygonF:
     """45° 切角矩形。corners = (左上, 右上, 右下, 左下)，True 表示切角。
 
-    与 lcars._chamfer_points 完全相同的几何。
+    cut 为切角边长（上限为宽高的一半），返回切角后的多边形顶点。
     """
     c = max(0.0, min(float(cut), w / 2.0, h / 2.0))
     tl, tr, br, bl = corners
@@ -139,8 +138,8 @@ def paint_chamfer(p: QPainter, rect: QRectF, cut: float, fill=None,
                   corners=(True, True, True, True)) -> None:
     """在 painter 上画一个切角形。
 
-    Qt 的 QPainter 有原生抗锯齿，不需要 Tk 版那套 4x 超采样 +
-    LANCZOS 缩放的位图缓存。这是迁移的净收益之一。
+    直接走 QPainter 的原生抗锯齿矢量路径绘制，不需要超采样、
+    缩放或位图缓存，填充与描边都在同一路径上完成。
     """
     poly = chamfer_polygon(rect.width(), rect.height(), cut, corners)
     poly.translate(rect.left(), rect.top())
@@ -160,7 +159,10 @@ def paint_chamfer(p: QPainter, rect: QRectF, cut: float, fill=None,
 def paint_round(p: QPainter, rect: QRectF, r: float, fill=None,
                 outline=None, bw: float = 1.0,
                 corners=(True, True, True, True)) -> None:
-    """圆角矩形，支持单角控制（与 lcars.aa_round_rect 对应）。"""
+    """圆角矩形，支持单角控制。
+
+    corners = (左上, 右上, 右下, 左下)，True 表示该角为圆角。
+    """
     tl, tr, br, bl = corners
     path = QPainterPath()
     x, y, w, h = rect.left(), rect.top(), rect.width(), rect.height()
@@ -197,8 +199,8 @@ def tracked_text(p: QPainter, x: float, y: float, text: str, font: QFont,
                  color, track: float = 2.0, anchor_v: str = 'middle') -> float:
     """宽字距文字：逐字符绘制。
 
-    Tk 没有字距控制，只能逐字符画。Qt 有 QFont.setLetterSpacing，
-    但逐字符绘制能保证与旧版完全一致的间距，所以保留这个实现。
+    虽然 Qt 自带 QFont.setLetterSpacing，这里仍逐字符绘制：
+    每个字符按字体的水平步进加上 track 依次排布，间距完全可控。
     返回总宽度。
     """
     p.setFont(font)
@@ -232,7 +234,8 @@ def micro_marks(p: QPainter, x: float, y: float, w: float, h: float,
                 color, seed: int = 0) -> None:
     """标题条右侧的条码块（近看有细节）。
 
-    与 lcars.micro_marks 相同的视觉，但用 Qt 原生绘制。
+    用 Qt 原生绘制：以 seed 为种子，在 [x, x + w) 内排布宽窄、
+    间隔、高度各异的实心矩形条，同一 seed 每次生成相同图案。
     """
     if w <= 4:
         return

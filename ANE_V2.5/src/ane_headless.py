@@ -1,7 +1,7 @@
 """AstroNebulaEngine 无界面作业执行层。
 
 CLI 和 MCP 都调用这里，保证两条路径行为完全一致。
-不依赖 tkinter，可以纯 headless 跑（只 import ane.renderer）。
+不依赖任何 GUI 工具包，可以纯 headless 跑（渲染核心是 ane.renderer）。
 """
 from __future__ import annotations
 

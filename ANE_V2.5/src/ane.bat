@@ -1,17 +1,18 @@
 @echo off
 rem AstroNebulaEngine CLI wrapper.
-rem Pins the interpreter: the project needs Python 3.14 (cv2 lives there).
-rem The default "python" on PATH is 3.12 and has no cv2.
+rem Needs Python 3.14 with the project dependencies.
+rem Set ANE_PYTHON to choose the interpreter; otherwise the Python launcher (3.14) or python on PATH is used.
 
 setlocal
 set "HERE=%~dp0"
-set "PY=C:\Python314\python.exe"
-
-if not exist "%PY%" (
-  echo [ane] Python 3.14 not found at %PY%
-  echo [ane] Edit this file and set PY to your 3.14 interpreter.
-  exit /b 1
+if defined ANE_PYTHON (
+  "%ANE_PYTHON%" "%HERE%ane_cli.py" %*
+  exit /b %ERRORLEVEL%
 )
-
-"%PY%" "%HERE%ane_cli.py" %*
+py -3.14 -c "import sys" >nul 2>nul
+if not errorlevel 1 (
+  py -3.14 "%HERE%ane_cli.py" %*
+  exit /b %ERRORLEVEL%
+)
+python "%HERE%ane_cli.py" %*
 exit /b %ERRORLEVEL%

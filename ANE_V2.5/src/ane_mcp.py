@@ -6,8 +6,8 @@
 {
   "mcpServers": {
     "astronebula": {
-      "command": "C:\\\\Python314\\\\python.exe",
-      "args": ["C:\\\\...\\\\ANE_V2.5\\\\src\\\\ane_mcp.py"]
+      "command": "python",
+      "args": ["ANE_V2.5/src/ane_mcp.py"]
     }
   }
 }

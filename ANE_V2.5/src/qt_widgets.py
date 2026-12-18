@@ -1,6 +1,6 @@
 """MARATHON 控件 —— PyQt6 版。
 
-与 lcars.py 的控件一一对应，视觉完全一致：
+提供以下控件，统一采用 MARATHON 视觉语言：
 - Block     -> 切角面板 + 实心标题条 + 右端编号
 - Pill      -> 切角按钮
 - Slider    -> 标签 + 读数 + 细轨道 + 方块滑块 + 刻度尺
@@ -8,10 +8,10 @@
 - Readout   -> HUD 读数
 - Bar       -> 进度条
 
-相比 Tk 版删掉的东西：
-- 4x 超采样位图缓存（Qt 原生抗锯齿）
-- 逐控件字体记录（Qt 的 QFont 继承）
-- 手工 hover 态（Qt 有 enterEvent/leaveEvent）
+实现上的取舍：
+- 直接使用 Qt 原生抗锯齿，无需 4x 超采样位图缓存
+- 字体交给 QFont 设置与继承，无需逐控件记录
+- hover 态由 enterEvent/leaveEvent 驱动，无需手工维护
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from qt_marathon import (ACID, CYAN, FG, F_CN, F_DISPLAY, F_MONO, MAGENTA,
 class Block(QWidget):
     """切角面板 + 实心标题条 + 右端编号。
 
-    与 lcars.Block 相同：
+    绘制规则：
     - 外框 1px 规则线，四角切角
     - 顶部标题条实心强调色，顶部两角切角，底部两角方
     - 标题黑字宽字距大写
@@ -55,7 +55,7 @@ class Block(QWidget):
         self._head_h = self.HEAD_H if title else 0
         self.setAutoFillBackground(False)
 
-        # 内容容器：用布局管理，不再手工算 pady
+        # 内容容器：独立子 QWidget，位置与尺寸由 _layout_body 统一设置
         self._body = QWidget(self)
         self._body.setAutoFillBackground(False)
         top = thick + self._head_h + (20 if subtitle else 4)
@@ -255,10 +255,9 @@ class SectionTag(QWidget):
 class Slider(QWidget):
     """Marathon 滑条：标签在上、读数在右上（等宽），细轨道 + 方块滑块 + 刻度尺。
 
-    与 lcars.Slider 视觉一致，但：
+    交互实现：
     - 数值输入用 QLineEdit（原生焦点、选区、右键菜单）
-    - 拖动用 mouseMoveEvent（原生）
-    - 不需要 Tk 的 bind 链
+    - 拖动用 mouseMoveEvent 原生处理：按下时进入拖动状态并更新数值，移动时继续跟随
     """
 
     valueChanged = pyqtSignal(float)
@@ -444,7 +443,7 @@ class Bar(QWidget):
 class VectorPad(QWidget):
     """速度矢量盘：拖动圆点同时改方向 (dir_x, dir_y) 与速度。
 
-    与 ui_widgets.VectorPad 的语义一致：
+    约定：
     - 归一化坐标 dx, dy ∈ [-1, 1]
     - speed = min(max_mag, dist * max_mag)
     - 右键清零

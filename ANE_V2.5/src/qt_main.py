@@ -1,6 +1,6 @@
 """AstroNebulaEngine —— PyQt6 主窗口。
 
-结构完全沿用 Tk 版（main.py）：
+窗口布局分为以下三部分：
 - 顶栏：酸绿色带字标 + 状态 + 保存/载入预设 + 常驻进度线
 - 主区：三个可拖拽分隔的预览井（成品 / 星云 / 粒子）
 - 底栏：五个检查器页签（01 星场 / 02 运动 / 03 时间 / 04 导出 / 05 蒙版）
@@ -1026,7 +1026,7 @@ class MainWindow(QMainWindow):
         old = max(0.1, float(self.settings.duration))
         k = v / old
         self.settings.duration = v
-        # 时长变化时节点按比例缩放（与 Tk 版 set_duration 一致）
+        # 时长变化时节点按比例缩放（保持各节点在总时长中的相对位置）
         if self.settings.speed_keys:
             self.settings.speed_keys = [(round(t * k, 4), val)
                                         for t, val in self.settings.speed_keys]
